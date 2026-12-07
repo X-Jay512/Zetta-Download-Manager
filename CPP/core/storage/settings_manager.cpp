@@ -23,7 +23,7 @@ namespace {
 const char* const kDefaultsJson = ZDM_STR(R"JSON({
   "appearance": { "theme": "theme1", "columnLines": false, "iconSaturation": 100, "themeRevision": 2 },
   "launch": {
-    "startWithWindows": false, "startMinimized": false, "showNotifications": true,
+    "startWithWindows": true, "startMinimized": false, "showNotifications": true,
     "watchClipboard": false, "keepAwake": true
   },
   "catch": {

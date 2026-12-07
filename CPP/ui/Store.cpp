@@ -27,7 +27,12 @@ void Store::onEvent(const QString& ch, const QJsonValue& v) {
     const QString id = o.value("id").toString();
     if (ch == "settings:changed") { m_settings = o; emit settingsChanged(); return; }
     if (ch == "download:added") {
-        if (!find(o.value("id").toString())) { m_dl.append(o); emit listChanged(); emit lifecycle("added", o.value("id").toString()); }
+        const QString addedId = o.value("id").toString();
+        if (addedId.isEmpty()) return;
+        if (QJsonObject* have = find(addedId)) *have = o;
+        else m_dl.append(o);
+        emit listChanged();
+        emit lifecycle("added", addedId);
         return;
     }
     if (ch == "download:removed") {
@@ -39,12 +44,24 @@ void Store::onEvent(const QString& ch, const QJsonValue& v) {
         return;
     }
     QJsonObject* d = find(id);
+    const bool rowEvent = ch == "download:progress" || ch == "download:complete" || ch == "download:metadata"
+        || ch == "download:error" || ch == "download:reset" || ch == "download:paused" || ch == "download:resumed"
+        || ch == "download:cleared";
+    if (!d && rowEvent && !id.isEmpty()) {
+        const QJsonObject got = m_b->invoke("progress:get", id).toObject();
+        QJsonObject rec = got.value("record").toObject();
+        if (!rec.value("id").toString().isEmpty()) {
+            if (got.value("progress").isObject()) rec["progress"] = got.value("progress");
+            m_dl.append(rec);
+            emit listChanged();
+            d = find(id);
+        }
+    }
     if (!d) return;
     const QString status = d->value("status").toString();
     if (ch == "download:progress") {
-        if (status == "paused" || status == "error") return;
+        if (status == "paused" || status == "error" || status == "cancelled" || status == "complete") return;
         const QString ds = o.value("status").toString();
-        if (status == "complete" && ds != "downloading" && (o.value("percent").isNull() || o.value("percent").isUndefined() || o.value("percent").toInt() == 100)) return;
         const bool merging = o.value("phase").toString() == "merging" || ds == "merging" || ds == "muxing";
         (*d)["status"] = merging ? "merging" : "downloading";
         QJsonObject slim = o;
@@ -58,6 +75,10 @@ void Store::onEvent(const QString& ch, const QJsonValue& v) {
         emit rowChanged(id);
     } else if (ch == "download:complete") {
         (*d)["status"] = "complete"; (*d)["path"] = o.value("path");
+        (*d)["error"] = ""; (*d)["errorBody"] = ""; (*d)["errorKind"] = ""; (*d)["errorTitle"] = "";
+        QJsonObject pr = d->value("progress").toObject();
+        pr["percent"] = 100; pr["speed"] = 0; pr["eta"] = QJsonValue::Null; pr["phase"] = ""; pr["status"] = "complete";
+        (*d)["progress"] = pr;
         if (!o.value("path").toString().isEmpty()) (*d)["fileName"] = QFileInfo(o.value("path").toString()).fileName();
         emit listChanged(); emit lifecycle("complete", id);
     } else if (ch == "download:metadata") {
@@ -65,11 +86,15 @@ void Store::onEvent(const QString& ch, const QJsonValue& v) {
             if (!o.value(k).isUndefined() && !o.value(k).isNull() && o.value(k).toVariant().toString().size() && o.value(k).toVariant().toString() != "0") (*d)[k] = o.value(k);
         emit listChanged();
     } else if (ch == "download:error") {
-        (*d)["status"] = "error"; (*d)["error"] = o.value("error"); (*d)["errorKind"] = o.value("errorKind");
+        (*d)["status"] = "error"; (*d)["error"] = o.value("error"); (*d)["errorBody"] = o.value("errorBody"); (*d)["errorKind"] = o.value("errorKind");
         (*d)["errorTitle"] = o.value("errorTitle").toString().isEmpty() ? "Failed" : o.value("errorTitle").toString();
+        if (o.contains("needsRefresh")) (*d)["needsRefresh"] = o.value("needsRefresh");
+        if (o.contains("canRefresh")) (*d)["canRefresh"] = o.value("canRefresh");
+        if (o.contains("canResume")) (*d)["canResume"] = o.value("canResume");
+        if (o.contains("mustRestart")) (*d)["mustRestart"] = o.value("mustRestart");
         emit listChanged(); emit lifecycle("error", id);
     } else if (ch == "download:reset") {
-        (*d)["status"] = "queued"; (*d)["error"] = ""; (*d)["errorKind"] = ""; (*d)["errorTitle"] = ""; (*d)["resumable"] = false;
+        (*d)["status"] = "queued"; (*d)["error"] = ""; (*d)["errorBody"] = ""; (*d)["errorKind"] = ""; (*d)["errorTitle"] = ""; (*d)["resumable"] = false;
         (*d)["progress"] = QJsonObject{{"downloaded", 0}, {"total", 0}, {"speed", 0}, {"percent", 0}};
         emit rowChanged(id);
     } else if (ch == "download:paused") {
@@ -78,11 +103,24 @@ void Store::onEvent(const QString& ch, const QJsonValue& v) {
             QJsonObject pr = d->value("progress").toObject(); pr["percent"] = o.value("savedPercent"); pr["speed"] = 0; pr["eta"] = QJsonValue::Null;
             (*d)["savedPercent"] = o.value("savedPercent"); (*d)["progress"] = pr;
         }
-        emit rowChanged(id); emit lifecycle("paused", id);
+        emit listChanged(); emit lifecycle("paused", id);
     } else if (ch == "download:resumed") {
-        (*d)["status"] = "downloading"; (*d)["error"] = ""; (*d)["errorKind"] = ""; (*d)["errorTitle"] = "";
+        (*d)["status"] = "downloading"; (*d)["error"] = ""; (*d)["errorBody"] = ""; (*d)["errorKind"] = ""; (*d)["errorTitle"] = "";
+        (*d)["needsRefresh"] = false; (*d)["canRefresh"] = false; (*d)["mustRestart"] = false;
+        if (!o.value("url").toString().isEmpty()) (*d)["url"] = o.value("url");
         if (o.value("redownload").toBool()) (*d)["progress"] = QJsonObject{{"downloaded", 0}, {"total", d->value("fileSize")}, {"percent", 0}, {"speed", 0}, {"eta", QJsonValue::Null}};
-        emit rowChanged(id); emit lifecycle("resumed", id);
+        emit listChanged(); emit lifecycle("resumed", id);
+    } else if (ch == "download:cleared") {
+        (*d)["status"] = "cancelled";
+        (*d)["path"] = "";
+        (*d)["error"] = "";
+        (*d)["errorBody"] = "";
+        (*d)["errorKind"] = "";
+        (*d)["errorTitle"] = "";
+        (*d)["savedPercent"] = 0;
+        (*d)["progress"] = QJsonObject{{"downloaded", 0}, {"total", 0}, {"speed", 0}, {"percent", 0}};
+        emit listChanged();
+        emit lifecycle("paused", id);
     }
 }
 
@@ -127,7 +165,19 @@ QueueEngine::QueueEngine(Store* s) : QObject(s), m_s(s) {
             const Queue* q = queueOf(id);
             if (q && q->retriesEnabled && q->retries > 0) {
                 int& n = m_retryCount[id];
-                if (n < q->retries) { ++n; const QString qid = q->id; QTimer::singleShot(3000, this, [this, id, qid] { if (m_running.contains(qid)) m_s->bridge()->send("download:resume", id); }); emit changed(); return; }
+                if (n < q->retries) { ++n; const QString qid = q->id; QTimer::singleShot(3000, this, [this, id, qid] {
+                    if (!m_running.contains(qid)) return;
+                    const QJsonObject* row = m_s->find(id);
+                    const QString page = row ? row->value("playlistUrl").toString() : QString();
+                    if (!page.isEmpty()) {
+                        for (const auto& other : m_s->list()) {
+                            if (other.value("id").toString() == id || other.value("playlistUrl").toString() != page) continue;
+                            const QString st = other.value("status").toString();
+                            if (st == "downloading" || st == "merging" || st == "connecting" || st == "paused") return;
+                        }
+                    }
+                    m_s->bridge()->send("download:resume", id);
+                }); emit changed(); return; }
             }
             m_failed.insert(id); checkRunning();
         } else if (kind == "paused") {
@@ -198,17 +248,25 @@ void QueueEngine::process(const QString& qid) {
     if (!q) { m_running.remove(qid); return; }
     const auto files = filesFor(*q);
     QVector<QJsonObject> active, pending;
+    QSet<QString> heldPages;
     for (const auto& f : files) {
         const QString st = f.value("status").toString(), id = f.value("id").toString();
+        const QString page = f.value("playlistUrl").toString();
+        if (!page.isEmpty() && (st == "downloading" || st == "merging" || st == "connecting" || st == "paused")) heldPages.insert(page);
         if (st == "downloading" || st == "merging") active << f;
         else if (!m_failed.contains(id) && !m_skipped.contains(id) && (st == "paused" || st == "error" || st == "queued")) pending << f;
     }
     if (active.isEmpty() && pending.isEmpty()) { m_running.remove(qid); afterStop(*q); emit changed(); return; }
     const int needed = qMax(1, concurrent) - active.size();
-    for (int i = 0; i < needed && i < pending.size(); ++i) {
+    int started = 0;
+    for (int i = 0; i < pending.size() && started < needed; ++i) {
+        const QString page = pending[i].value("playlistUrl").toString();
+        if (!page.isEmpty() && heldPages.contains(page)) continue;
         const QString id = pending[i].value("id").toString();
         m_s->setStatusQuiet(id, "downloading");
         m_s->bridge()->send("download:resume", id);
+        if (!page.isEmpty()) heldPages.insert(page);
+        ++started;
     }
     emit changed();
 }

@@ -76,7 +76,7 @@ protected:
     }
 };
 QJsonObject paneDefaults(const QString& pane) {
-    if (pane == "launch") return QJsonObject{{"startWithWindows", false}, {"startMinimized", false}, {"showNotifications", true}, {"keepAwake", true}};
+    if (pane == "launch") return QJsonObject{{"startWithWindows", true}, {"startMinimized", false}, {"showNotifications", true}, {"keepAwake", true}};
     if (pane == "library") return QJsonObject{{"rememberLastFolder", true}, {"lastFolder", ""}, {"useServerFileTime", false}, {"removeMissing", false}};
     if (pane == "behavior") return QJsonObject{{"confirmBeforeStart", true}, {"showCompleteDialog", true}, {"startWhileDialog", true}, {"queueOnLater", true}, {"confirmDelete", true},
         {"ignoreMtime", false}, {"ignoreSsl", false}, {"retryFailed", false}, {"retryCount", 3}, {"duplicateAction", "ask"}};

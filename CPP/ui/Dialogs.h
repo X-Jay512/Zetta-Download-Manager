@@ -68,6 +68,13 @@ public:
     CompleteDialog(Bridge* b, const QJsonObject& data);
 };
 
+// ---- standalone error notification dialog
+class ErrorDialog : public FramelessWindow {
+    Q_OBJECT
+public:
+    ErrorDialog(Store* s, const QJsonObject& data);
+};
+
 // ---- properties.html
 class PropertiesDialog : public FramelessWindow {
     Q_OBJECT
@@ -85,6 +92,10 @@ class RefreshWait : public FramelessWindow {
     Q_OBJECT
 public:
     RefreshWait(Bridge* b, const QString& name);
+protected:
+    void closeEvent(QCloseEvent* e) override;
+private:
+    Bridge* m_b; bool m_stopped = false;
 };
 
 // ---- playlist.html / playlist.js
@@ -92,6 +103,7 @@ class PlaylistDialog : public FramelessWindow {
     Q_OBJECT
 public:
     PlaylistDialog(Bridge* b, const QString& presetUrl);
+    void openUrl(const QString& url);
 private:
     struct Fmt { QString id, ext; int height = 0, abr = 0; double size = 0; };
     struct Vid { QJsonObject entry; bool checked = true, probed = false; QVector<Fmt> v, a; int vh = 0, ab = 0; };

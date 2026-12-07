@@ -25,6 +25,7 @@ private:
     void onSort(const QString& col);
     void openDeleteMenu();
     void applyDeleteChoice(bool deleteFiles);
+    void resumeDownloads(const QStringList& ids);
     void openQueueMenu(QWidget* anchor, bool start);
     void selectAll();
     void removeSelectedConfirm();
@@ -33,6 +34,7 @@ private:
 
     Store* m_s; QueueEngine* m_q;
     DownloadList* m_list; Sidebar* m_side;
+    QString m_lastErrId;
     QString m_cat = "all", m_sortCol; bool m_sortAsc = true;
     QHash<QString, ToolBtn*> m_btn;
     QStringList m_order;                              // visible ids, for shift-click

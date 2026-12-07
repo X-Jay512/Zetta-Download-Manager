@@ -73,7 +73,15 @@ PlaylistDialog::PlaylistDialog(Bridge* b, const QString& preset) : FramelessWind
     connect(m_dl, &QAbstractButton::clicked, this, [this] { startDownload(); });
     connect(close, &QAbstractButton::clicked, this, [this] { this->close(); });
     loadQueues();
-    if (!preset.isEmpty()) { m_url->setText(preset); QTimer::singleShot(0, this, [this] { load(); }); }
+    if (!preset.isEmpty()) openUrl(preset);
+}
+
+void PlaylistDialog::openUrl(const QString& url) {
+    const QString next = url.trimmed();
+    if (next.isEmpty()) return;
+    if (m_url->text().trimmed() == next && !m_vids.isEmpty()) return;
+    m_url->setText(next);
+    load();
 }
 
 void PlaylistDialog::loadQueues() {

@@ -25,6 +25,7 @@ protected:
     void mouseReleaseEvent(QMouseEvent*) override;
     void mouseDoubleClickEvent(QMouseEvent*) override;
     void contextMenuEvent(QContextMenuEvent*) override;
+    bool viewportEvent(QEvent* e) override;
     void leaveEvent(QEvent*) override { m_hoverId.clear(); m_hoverCol = -1; viewport()->update(); }
 private:
     int rowH() const { return 40 + (Theme::I().lines() ? 1 : 0); }

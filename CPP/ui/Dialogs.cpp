@@ -215,6 +215,12 @@ AddDialog::AddDialog(Bridge* b, const QJsonObject& data) : FramelessWindow(addSp
     auto* enter = new QShortcut(QKeySequence(Qt::Key_Return), this);
     connect(enter, &QShortcut::activated, this, [this, start, dok] { if (m_pageDup->isVisible()) dok->click(); else if (!m_queuePanel->isVisible()) start->click(); });
     fit();
+    if (data.value("duplicate").toBool()) {
+        m_opts = data;
+        m_opts.remove("duplicate");
+        m_opts.remove("existing");
+        showDuplicate(data);
+    }
 }
 
 QString AddDialog::folderFor(const QString& kind) const {
@@ -411,15 +417,100 @@ CompleteDialog::CompleteDialog(Bridge* b, const QJsonObject& data) : FramelessWi
     fh->addWidget(bc, 1); fh->addWidget(bf, 1); fh->addWidget(bo, 1); fv->addWidget(fr); v->addWidget(ft);
     auto closeSheet = [this, b, tg] { if (tg->toggle()->isChecked()) b->invoke("settings:update", QJsonObject{{"behavior", QJsonObject{{"showCompleteDialog", false}}}}); close(); };
     connect(bo, &QAbstractButton::clicked, this, [=] { if (!path.isEmpty()) b->send("download:open-file", path); closeSheet(); });
-    connect(bf, &QAbstractButton::clicked, this, [=] { if (!path.isEmpty()) b->send("download:open-folder", path); });
+    connect(bf, &QAbstractButton::clicked, this, [=] { if (!path.isEmpty()) b->send("download:open-folder", path); closeSheet(); });
     connect(bc, &QAbstractButton::clicked, this, closeSheet);
     connect(cp, &QAbstractButton::clicked, this, [=] { copyText(url, cp); });
     layout()->activate(); setFixedHeight(28 + bd->sizeHint().height() + ft->sizeHint().height());
 }
 
+// =================================================================== ErrorDialog
+ErrorDialog::ErrorDialog(Store* s, const QJsonObject& data)
+    : FramelessWindow([] { TitleSpec s2; s2.h = 28; s2.barClear = true; s2.border = false; s2.winBg = TitleSpec::Card; return s2; }(), false, true) {
+    setFixedWidth(480);
+    Bridge* b = s->bridge();
+    const QString id = data.value("id").toString();
+    const QString name = data.value("fileName").toString("Download");
+    const QString title = data.value("errorTitle").toString().isEmpty() ? QString("Download failed") : data.value("errorTitle").toString();
+    const QString bodyText = data.value("errorBody").toString();
+    const QString rawErr = data.value("error").toString();
+    const QString explain = !bodyText.isEmpty() ? bodyText : (!rawErr.isEmpty() ? rawErr : QString("The download stopped before the file was complete."));
+    const bool canRefresh = data.value("canRefresh").toBool();
+    const bool canResume = data.value("canResume").toBool();
+    const bool mustRestart = data.value("mustRestart").toBool();
+
+    QString guidance;
+    if (canRefresh) guidance = "The link or session expired. Refresh the address from your browser to continue downloading.";
+    else if (mustRestart) guidance = "Saved pieces cannot be resumed safely. Start the download again from the beginning.";
+    else if (canResume) guidance = "You can resume this download from where it stopped.";
+    else guidance = "This download cannot continue automatically.";
+
+    auto* v = vbox(body(), 0);
+    auto* bd = new QWidget; auto* bv = vbox(bd, 0, QMargins(16, 12, 16, 10));
+    auto* head = new QWidget; auto* hh = hbox(head, 12);
+    auto* icon = new QLabel; icon->setFixedSize(36, 36); icon->setPixmap(Theme::fileIcon(name, 36)); hh->addWidget(icon, 0, Qt::AlignTop);
+    auto* col = new QWidget; auto* cv = vbox(col, 4);
+    auto* fname = makeLabel(name, 13, 650, "t1"); fname->setWordWrap(true); cv->addWidget(fname);
+    auto* et = makeLabel(title, 12, 600, "danger"); et->setWordWrap(true); cv->addWidget(et);
+    hh->addWidget(col, 1);
+    bv->addWidget(head); bv->addSpacing(10);
+    auto* desc = makeLabel(explain, 12, 400, "t1"); desc->setWordWrap(true); bv->addWidget(desc); bv->addSpacing(6);
+    auto* hint = makeLabel(guidance, 11, 400, "t2"); hint->setWordWrap(true); bv->addWidget(hint);
+    v->addWidget(bd);
+
+    auto* ft = new QWidget; auto* fv = vbox(ft, 0); fv->addWidget(hsep("1"));
+    auto* fr = new QWidget; auto* fh = hbox(fr, 8, QMargins(16, 8, 16, 12));
+    auto mk = [&](PushButton::Kind k, const QString& t) {
+        auto* x = new PushButton(k, t); x->metrics(12, 5, 6, 600);
+        x->setMinimumHeight(30); x->setMaximumHeight(30);
+        x->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed); return x;
+    };
+    auto* bc = mk(PushButton::Secondary, "Close");
+    auto* bdBtn = mk(PushButton::Secondary, "Details");
+    fh->addWidget(bc, 1); fh->addWidget(bdBtn, 1);
+
+    PushButton* actBtn = nullptr;
+    if (canRefresh) actBtn = mk(PushButton::Primary, "Refresh link");
+    else if (mustRestart) actBtn = mk(PushButton::Primary, "Redownload");
+    else if (canResume) actBtn = mk(PushButton::Primary, "Resume");
+    if (actBtn) fh->addWidget(actBtn, 1);
+    fv->addWidget(fr); v->addWidget(ft);
+
+    connect(bc, &QAbstractButton::clicked, this, [this] { close(); });
+    connect(bdBtn, &QAbstractButton::clicked, this, [s, b, data, id] {
+        QJsonObject detail = data;
+        if (const QJsonObject* cur = !id.isEmpty() ? s->find(id) : nullptr) {
+            detail = *cur;
+            for (auto it = data.begin(); it != data.end(); ++it) {
+                if (detail.value(it.key()).isNull() || detail.value(it.key()).isUndefined()
+                    || (it.value().isString() && detail.value(it.key()).toString().isEmpty())) {
+                    detail[it.key()] = it.value();
+                }
+            }
+        }
+        b->send("window:open-properties", detail);
+    });
+    if (actBtn) {
+        connect(actBtn, &QAbstractButton::clicked, this, [this, b, id, canRefresh, mustRestart] {
+            if (canRefresh) b->send("refresh:accept", id);
+            else if (mustRestart) { b->send("download:redownload", id); b->send("progress:open", id); }
+            else { b->send("download:resume", id); b->send("progress:open", id); }
+            close();
+        });
+    }
+    connect(b, &Bridge::event, this, [this, id](const QString& ch, const QJsonValue& val) {
+        const QJsonObject o = val.toObject();
+        if (ch == "download:removed") {
+            for (const auto& v2 : o.value("ids").toArray()) if (v2.toString() == id) { close(); return; }
+        } else if ((ch == "download:resumed" || ch == "download:complete") && o.value("id").toString() == id) {
+            close();
+        }
+    });
+    layout()->activate(); setFixedHeight(28 + bd->sizeHint().height() + ft->sizeHint().height());
+}
+
 // =================================================================== PropertiesDialog
 PropertiesDialog::PropertiesDialog(Bridge* b, const QJsonObject& d) : FramelessWindow(popupSpec("File Properties"), false, true) {
-    setFixedSize(480, 600);
+    setFixedWidth(500);
     auto* v = vbox(body(), 0, QMargins(16, 16, 16, 16));
     auto* head = new QWidget; auto* hh = hbox(head, 16, QMargins(0, 0, 0, 12));
     auto* ico = new QLabel; ico->setFixedSize(48, 48); ico->setAlignment(Qt::AlignCenter);
@@ -443,9 +534,20 @@ PropertiesDialog::PropertiesDialog(Bridge* b, const QJsonObject& d) : FramelessW
     rowOf("Save To:", path, od);
     auto ro = [&](const QString& l, const QString& t) { auto* e = makeEdit("prop", nullptr, true); e->setText(t); return rowOf(l, e); };
     ro("Address:", d.value("url").toString()); ro("Description:", d.value("description").toString());
-    if (d.value("status").toString() == "error" && !d.value("error").toString().isEmpty()) {
-        const QString et = d.value("errorTitle").toString();
-        auto* pl = val(et.isEmpty() ? d.value("error").toString() : et + ". " + d.value("error").toString()); pl->setWordWrap(true); rowOf("Problem:", pl);
+    const QString errTitle = d.value("errorTitle").toString(), errBody = d.value("errorBody").toString();
+    const QString errRaw = d.value("error").toString(), errKind = d.value("errorKind").toString();
+    if (d.value("status").toString() == "error" || !errTitle.isEmpty() || !errBody.isEmpty() || !errRaw.isEmpty()) {
+        const QString headErr = !errTitle.isEmpty()
+            ? (!errKind.isEmpty() ? QString("%1 (%2)").arg(errTitle, errKind) : errTitle)
+            : (!errKind.isEmpty() ? errKind : QString("Failed"));
+        auto* pt = makeLabel(headErr, 12, 600, "danger"); pt->setWordWrap(true); rowOf("Problem:", pt);
+        if (!errBody.isEmpty()) { auto* pb = val(errBody); pb->setWordWrap(true); rowOf("Reason:", pb); }
+        if (!errRaw.isEmpty() && errRaw != errBody) ro("Error Detail:", errRaw);
+        QString recText = "Can retry";
+        if (d.value("canRefresh").toBool()) recText = "Can refresh link from browser and resume";
+        else if (d.value("mustRestart").toBool()) recText = "Partial pieces cannot resume (must redownload)";
+        else if (d.contains("canResume") && !d.value("canResume").toBool()) recText = "Cannot resume automatically";
+        auto* prl = val(recText); prl->setWordWrap(true); rowOf("Recovery:", prl);
     }
     v->addSpacing(8); v->addWidget(hsep("1")); v->addSpacing(12);
     auto* title = makeLabel("NETWORK DETAILS", 11, 600, "muted"); v->addWidget(title); v->addSpacing(8);
@@ -463,6 +565,7 @@ PropertiesDialog::PropertiesDialog(Bridge* b, const QJsonObject& d) : FramelessW
     connect(od, &QAbstractButton::clicked, this, [=] { if (!fp.isEmpty()) b->send("download:open-folder", fp); });
     connect(open, &QAbstractButton::clicked, this, [=] { if (!fp.isEmpty()) { b->send("download:open-file", fp); close(); } });
     connect(ok, &QAbstractButton::clicked, this, [this] { close(); });
+    layout()->activate(); setFixedHeight(qBound(560, 32 + body()->sizeHint().height(), 720));
 }
 
 // =================================================================== refresh dialogs
@@ -479,20 +582,33 @@ RefreshAsk::RefreshAsk(Bridge* b, const QString& id, const QString& name) : Fram
     connect(cancel, &QAbstractButton::clicked, this, [=] { b->send("refresh:decline", id); close(); });
     layout()->activate(); setFixedHeight(32 + body()->sizeHint().height());
 }
-RefreshWait::RefreshWait(Bridge* b, const QString& name) : FramelessWindow(popupSpec("Waiting for a new address"), false, true) {
+RefreshWait::RefreshWait(Bridge* b, const QString& name) : FramelessWindow(popupSpec("Waiting for a new address"), false, true), m_b(b) {
     setFixedWidth(440);
     auto* v = vbox(body(), 12, QMargins(18, 18, 18, 14));
     auto* l = makeLabel("ZDM is waiting for a new address to resume:", 13, 400, "t2"); l->setWordWrap(true); v->addWidget(l);
     auto* n = makeLabel(name, 13, 600, "t1"); n->setWordWrap(true); v->addWidget(n);
     auto* a = new QWidget; auto* ah = hbox(a, 0); ah->addStretch(1);
     auto* stop = new PushButton(PushButton::Secondary, "Stop waiting"); ah->addWidget(stop); v->addWidget(a);
-    connect(stop, &QAbstractButton::clicked, this, [=] { b->send("refresh:stop"); close(); });
+    connect(stop, &QAbstractButton::clicked, this, [this, b] { m_stopped = true; b->send("refresh:stop"); close(); });
     layout()->activate(); setFixedHeight(32 + body()->sizeHint().height());
+}
+void RefreshWait::closeEvent(QCloseEvent* e) {
+    if (!m_stopped && !property("zdm_done").toBool()) m_b->send("refresh:stop");
+    m_stopped = true;
+    FramelessWindow::closeEvent(e);
 }
 
 // =================================================================== WindowManager
 WindowManager::WindowManager(Store* s, QueueEngine* q, QObject* parent) : QObject(parent), m_s(s), m_q(q) {
     connect(s->bridge(), &Bridge::openWindow, this, &WindowManager::open);
+    connect(s->bridge(), &Bridge::event, this, [this](const QString& ch, const QJsonValue&) {
+        if (ch == "refresh:done") {
+            if (QWidget* w = m_open.value("refresh-wait")) {
+                w->setProperty("zdm_done", true);
+                w->close();
+            }
+        }
+    });
 }
 void WindowManager::open(const QString& name, const QJsonValue& arg) {
     Bridge* b = m_s->bridge();
@@ -503,9 +619,35 @@ void WindowManager::open(const QString& name, const QJsonValue& arg) {
     if (name == "address") unique("address", [&] { return new AddressDialog(b); });
     else if (name == "add") showWin(new AddDialog(b, arg.toObject()));
     else if (name == "complete") showWin(new CompleteDialog(b, arg.toObject()));
-    else if (name == "properties") showWin(new PropertiesDialog(b, arg.toObject()));
+    else if (name == "error") {
+        const QJsonObject o = arg.toObject();
+        const QString id = o.value("id").toString();
+        if (id.isEmpty()) showWin(new ErrorDialog(m_s, o));
+        else unique("error:" + id, [&] { return new ErrorDialog(m_s, o); });
+    }
+    else if (name == "properties") {
+        const QJsonObject o = arg.toObject();
+        const QString id = o.value("id").toString();
+        if (id.isEmpty()) { showWin(new PropertiesDialog(b, o)); }
+        else {
+            if (QWidget* prev = m_open.take("properties:" + id)) prev->close();
+            QWidget* w = new PropertiesDialog(b, o);
+            m_open["properties:" + id] = w;
+            showWin(w);
+        }
+    }
     else if (name == "progress") { const QString id = arg.isObject() ? arg.toObject().value("id").toString() : arg.toString(); unique("progress:" + id, [&] { return new ProgressDialog(m_s, id); }); }
-    else if (name == "playlist") unique("playlist", [&] { return new PlaylistDialog(b, arg.toString()); });
+    else if (name == "playlist") {
+        const QString url = arg.toString();
+        if (auto* open = qobject_cast<PlaylistDialog*>(m_open.value("playlist"))) {
+            if (!url.isEmpty()) open->openUrl(url);
+            bringToFront(open);
+        } else {
+            auto* created = new PlaylistDialog(b, url);
+            m_open["playlist"] = created;
+            showWin(created);
+        }
+    }
     else if (name == "settings") unique("settings", [&] { return new SettingsDialog(m_s); });
     else if (name == "extension-setup") unique("extension-setup", [&] { return new ExtensionSetup(m_s); });
     else if (name == "scheduler") {
@@ -513,7 +655,7 @@ void WindowManager::open(const QString& name, const QJsonValue& arg) {
         const QJsonObject o = arg.toObject(); w->navigate(o.value("queueId").toString(), o.value("tab").toString());
     }
     else if (name == "refresh-ask") { const QJsonObject o = arg.toObject(); showWin(new RefreshAsk(b, o.value("id").toString(), o.value("name").toString("this file"))); }
-    else if (name == "refresh-wait") showWin(new RefreshWait(b, arg.toString("this file")));
+    else if (name == "refresh-wait") unique("refresh-wait", [&] { return new RefreshWait(b, arg.toString("this file")); });
 }
 
 #include "Dialogs.moc"

@@ -234,7 +234,15 @@ QPixmap Theme::icon(const QString& rel, Use use, int logical, bool disabled) con
 
 QPixmap Theme::fileIcon(const QString& pathOrName, int logical) {
     static QFileIconProvider prov;
-    return prov.icon(QFileInfo(pathOrName.isEmpty() ? QStringLiteral("file.bin") : pathOrName)).pixmap(logical, logical);
+    qreal dpr = qApp ? qApp->devicePixelRatio() : 1.0;
+    if (dpr < 1.0) dpr = 1.0;
+    const int px = qMax(1, qRound(logical * dpr));
+    QPixmap pm = prov.icon(QFileInfo(pathOrName.isEmpty() ? QStringLiteral("file.bin") : pathOrName)).pixmap(QSize(px, px));
+    if (pm.isNull()) return pm;
+    if (pm.width() != px || pm.height() != px)
+        pm = pm.scaled(px, px, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    pm.setDevicePixelRatio(dpr);
+    return pm;
 }
 
 // ---------------------------------------------------------------- QSS

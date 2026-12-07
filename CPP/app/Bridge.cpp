@@ -15,7 +15,7 @@ QJsonObject MockBridge::defaults() const {
     const QString base = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     auto f = [&](const char* sub) { return sub[0] ? base + "/" + sub : base; };
     QJsonObject o;
-    o["launch"] = QJsonObject{{"startWithWindows", false}, {"startMinimized", false}, {"showNotifications", true}, {"keepAwake", true}};
+    o["launch"] = QJsonObject{{"startWithWindows", true}, {"startMinimized", false}, {"showNotifications", true}, {"keepAwake", true}};
     o["catch"] = QJsonObject{{"detected", QJsonArray{}}};
     o["library"] = QJsonObject{{"defaultPath", base}, {"tempPath", base + ZDM_STR("/.parts")}, {"rememberLastFolder", true}, {"useServerFileTime", false}, {"removeMissing", false},
         {"folders", QJsonObject{{"general", f("")}, {"compressed", f("Compressed")}, {"documents", f("Documents")}, {"music", f("Sounds")},

@@ -279,7 +279,7 @@ static QString playlistKey(const QString& url) {
     return t;
 }
 static bool isActiveSt(const QString& s) { return s == "downloading" || s == "merging"; }
-static bool isStartable(const QString& s) { return s == "paused" || s == "error" || s == "queued"; }
+static bool isStartable(const QString& s) { return s == "paused" || s == "error" || s == "queued" || s == "cancelled"; }
 
 // =================================================================== MainWindow
 static TitleSpec mainSpec() { TitleSpec s; s.h = 32; s.caption = "Zetta Download Manager"; s.app = true; s.border = false; s.buttons = 7; s.winBg = TitleSpec::Sec; return s; }
@@ -306,7 +306,9 @@ MainWindow::MainWindow(Store* s, QueueEngine* q) : FramelessWindow(mainSpec(), t
     connect(add("add-url", "add-url.png", "Add URL", true), &QAbstractButton::clicked, this, [this] { m_s->bridge()->send("window:open-address-dialog"); });
     connect(add("playlist", "add-playlist.png", "Playlist", true), &QAbstractButton::clicked, this, [this] { m_s->bridge()->send("window:open-playlist"); });
     connect(add("resume", "resume.png", "Resume", false), &QAbstractButton::clicked, this, [this] {
-        for (const auto& d : selected()) if (isStartable(d.value("status").toString())) { m_s->setStatusQuiet(d.value("id").toString(), "downloading"); m_s->bridge()->send("download:resume", d.value("id").toString()); }
+        QStringList ids;
+        for (const auto& d : selected()) ids << d.value("id").toString();
+        resumeDownloads(ids);
         updateToolbar();
     });
     connect(add("stop", "stop.png", "Stop", false), &QAbstractButton::clicked, this, [this] {
@@ -381,7 +383,7 @@ MainWindow::MainWindow(Store* s, QueueEngine* q) : FramelessWindow(mainSpec(), t
     connect(m_s, &Store::rowChanged, this, [this](const QString& id) { m_list->repaintRow(id); updateToolbar(); });
     connect(m_q, &QueueEngine::changed, this, [this] { m_side->rebuildQueues(m_q); m_list->viewport()->update(); updateToolbar(); });
     connect(&Theme::I(), &Theme::changed, this, [this] { m_list->viewport()->update(); });
-    connect(m_s->bridge(), &Bridge::event, this, [this](const QString& ch, const QJsonValue&) {
+    connect(m_s->bridge(), &Bridge::event, this, [this](const QString& ch, const QJsonValue& v) {
         if (ch == "playlists:changed") {
             m_playlists.clear(); for (const auto& x : m_s->bridge()->invoke("playlist:saved").toArray()) m_playlists << x.toObject();
             m_side->rebuildPlaylists(m_playlists);
@@ -392,6 +394,31 @@ MainWindow::MainWindow(Store* s, QueueEngine* q) : FramelessWindow(mainSpec(), t
             m_q->stopAll();
             for (const auto& d : QVector<QJsonObject>(m_s->list())) if (isActiveSt(d.value("status").toString())) { m_s->setStatusQuiet(d.value("id").toString(), "paused"); m_s->bridge()->send("download:pause", d.value("id").toString()); }
             updateToolbar();
+        } else if (ch == "download:error") {
+            const QJsonObject o = v.toObject();
+            if (!o.value("notify").toBool(true)) return;
+            const QString id = o.value("id").toString();
+            const QJsonObject* d = m_s->find(id);
+            const QString fileName = !o.value("fileName").toString().isEmpty()
+                                         ? o.value("fileName").toString()
+                                         : (d ? d->value("fileName").toString("Download") : QString("Download"));
+            const QString title = o.value("errorTitle").toString().isEmpty() ? QString("Download failed") : o.value("errorTitle").toString();
+            const QString body = o.value("errorBody").toString();
+            const QString detail = !body.isEmpty() ? body : o.value("error").toString("The download stopped before the file was complete.");
+            m_lastErrId = id;
+            if ((!isVisible() || isMinimized()) && m_tray && m_tray->isVisible()
+                && m_s->settings().value("launch").toObject().value("showNotifications").toBool(true)) {
+                m_tray->showMessage(title + QString::fromUtf8(" \xE2\x80\x94 ") + fileName, detail, QSystemTrayIcon::Warning, 6000);
+            }
+        } else if (ch == "download:complete") {
+            const QJsonObject o = v.toObject();
+            const QString id = o.value("id").toString();
+            if (m_tray && m_tray->isVisible() && m_s->settings().value("launch").toObject().value("showNotifications").toBool(true)
+                && !m_s->settings().value("behavior").toObject().value("showCompleteDialog").toBool(true)) {
+                const QJsonObject* d = m_s->find(id);
+                const QString name = d ? d->value("fileName").toString("Download") : QFileInfo(o.value("path").toString()).fileName();
+                m_tray->showMessage("Download complete", name, QSystemTrayIcon::Information, 4000);
+            }
         }
     });
     auto* sc = new QShortcut(QKeySequence("Ctrl+A"), this);
@@ -433,7 +460,29 @@ void MainWindow::setupTray() {
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) showFromTray();
     });
+    connect(m_tray, &QSystemTrayIcon::messageClicked, this, [this] {
+        showFromTray();
+        if (const QJsonObject* d = !m_lastErrId.isEmpty() ? m_s->find(m_lastErrId) : nullptr) {
+            m_s->bridge()->send("window:open-properties", *d);
+        }
+    });
     m_tray->show();
+}
+
+void MainWindow::resumeDownloads(const QStringList& ids) {
+    QStringList resumed;
+    for (const QString& i : ids) {
+        QJsonObject* d = m_s->find(i);
+        if (!d || !isStartable(d->value("status").toString())) continue;
+        (*d)["error"] = ""; (*d)["errorBody"] = ""; (*d)["errorKind"] = ""; (*d)["errorTitle"] = "";
+        (*d)["canRefresh"] = false; (*d)["mustRestart"] = false;
+        m_s->setStatusQuiet(i, "downloading");
+        m_s->bridge()->send("download:resume", i);
+        resumed << i;
+    }
+    if (!resumed.isEmpty()) {
+        m_s->bridge()->send("progress:open", resumed.first());
+    }
 }
 
 void MainWindow::showFromTray() {
@@ -654,14 +703,16 @@ void MainWindow::onContext(const QString& id, const QPoint& g) {
     });
     m->addSeparator();
     act("Resume Download", !(allComplete || allDownloading), [=] {
-        for (const QString& i : ids) { const QJsonObject* d = m_s->find(i); if (d && isStartable(d->value("status").toString())) m_s->setStatusQuiet(i, "downloading"); send("download:resume", i); }
+        resumeDownloads(ids);
         updateToolbar();
     });
     act("Stop Download", anyActive, [=] {
         for (const QString& i : ids) { const QJsonObject* d = m_s->find(i); if (d && isActiveSt(d->value("status").toString())) m_s->setStatusQuiet(i, "paused"); send("download:pause", i); }
         updateToolbar();
     });
-    act("Refresh download address", true, [] {});
+    const bool canRefreshAddr = one && !allComplete && (!S[0].value("sourcePage").toString().isEmpty()
+        || !S[0].value("referrer").toString().isEmpty() || !S[0].value("url").toString().isEmpty());
+    act("Refresh download address", canRefreshAddr, [=] { send("refresh:ask", S[0].value("id").toString()); });
     m->addSeparator();
     auto* sub = makeMenu(m, 210, true);
     for (const Queue& q : m_q->choices(ids)) { const QString qid = q.id; sub->addAction(q.name, this, [this, ids, qid] { m_q->assign(ids, qid); }); }

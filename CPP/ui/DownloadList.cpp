@@ -13,6 +13,7 @@ static QString statusLabel(const QString& s) {
     if (s == "paused") return "Paused";
     if (s == "queued") return "Queued";
     if (s == "error") return "Failed";
+    if (s == "cancelled") return "Cancelled";
     if (s == "merging" || s == "muxing") return "Assembling";
     return s.isEmpty() ? s : s.left(1).toUpper() + s.mid(1);
 }
@@ -166,8 +167,12 @@ void DownloadList::drawRow(QPainter& p, const QJsonObject& d, int y, int W) {
             p.fillPath(fp, status == "paused" ? QBrush(t.warn) : mux ? Theme::I().accentBrush(bar) : QBrush(t.ok));
         } else {
             QColor c = t.t1;
-            if (status == "error") c = t.danger; else if (status == "queued") c = t.muted;
-            const QString text = statusLabel(status);
+            if (status == "error") c = t.danger; else if (status == "queued" || status == "cancelled") c = t.muted;
+            QString text = statusLabel(status);
+            if (status == "error") {
+                const QString et = d.value("errorTitle").toString();
+                if (!et.isEmpty() && et != "Failed") text = "Failed: " + et;
+            }
             const int tl = QFontMetrics(f11b).lineSpacing();
             p.setFont(f11b); p.setPen(c);
             p.drawText(QRect(cr.x() + 10, cr.y() + 8 + (ls12 - tl) / 2, cr.width() - 20, tl), Qt::AlignVCenter | Qt::AlignLeft, QFontMetrics(f11b).elidedText(text, Qt::ElideRight, cr.width() - 20));
@@ -236,4 +241,36 @@ void DownloadList::mouseDoubleClickEvent(QMouseEvent* e) {
 void DownloadList::contextMenuEvent(QContextMenuEvent* e) {
     const int r = rowAt(e->pos().y());
     emit contextRequested(r >= 0 ? m_rows[r].value("id").toString() : QString(), e->globalPos());
+}
+bool DownloadList::viewportEvent(QEvent* e) {
+    if (e->type() == QEvent::ToolTip) {
+        auto* he = static_cast<QHelpEvent*>(e);
+        const int r = rowAt(he->pos().y());
+        if (r >= 0) {
+            const QJsonObject& row = m_rows[r];
+            if (row.value("status").toString() == "error") {
+                const QString t = row.value("errorTitle").toString("Failed");
+                const QString body = row.value("errorBody").toString();
+                const QString raw = row.value("error").toString();
+                QStringList parts;
+                if (!t.isEmpty()) parts << t;
+                if (!body.isEmpty()) parts << body;
+                if (!raw.isEmpty() && raw != body && raw != t) parts << raw;
+                if (!parts.isEmpty()) {
+                    QToolTip::showText(he->globalPos(), parts.join('\n'), viewport());
+                    return true;
+                }
+            } else if (he->pos().x() >= colX(1) && he->pos().x() < colX(1) + m_w[1]) {
+                const QString name = row.value("fileName").toString();
+                if (!name.isEmpty()) {
+                    QToolTip::showText(he->globalPos(), name, viewport());
+                    return true;
+                }
+            }
+        }
+        QToolTip::hideText();
+        e->ignore();
+        return true;
+    }
+    return QAbstractScrollArea::viewportEvent(e);
 }

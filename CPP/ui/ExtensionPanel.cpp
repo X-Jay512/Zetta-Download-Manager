@@ -329,6 +329,8 @@ void ExtensionPanel::paintRows() {
         auto* h = hbox(box, 12, QMargins(12, 8, 12, 8));
         auto* icon = new QLabel(box);
         icon->setFixedSize(18, 18);
+        icon->setAlignment(Qt::AlignCenter);
+        icon->setScaledContents(true);
         const QString exe = row.value("exe").toString();
         if (!exe.isEmpty()) icon->setPixmap(Theme::fileIcon(exe, 18));
         h->addWidget(icon, 0, Qt::AlignVCenter);

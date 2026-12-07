@@ -151,7 +151,13 @@ struct ProgressDialog::Impl {
         const QString st = rec.value("status").toString();
         if (rec.isEmpty()) return "Downloading";
         if (st == "paused") return "Pause"; if (st == "complete") return "Complete";
-        if (st == "error") { const QString t = rec.value("errorTitle").toString(), e = rec.value("error").toString(); if (!t.isEmpty() && !e.isEmpty()) return t + ". " + e; return !t.isEmpty() ? t : (!e.isEmpty() ? e : "Failed"); }
+        if (st == "error") {
+            const QString t = rec.value("errorTitle").toString();
+            const QString body = rec.value("errorBody").toString();
+            const QString e = !body.isEmpty() ? body : rec.value("error").toString();
+            if (!t.isEmpty() && !e.isEmpty()) return t + ". " + e;
+            return !t.isEmpty() ? t : (!e.isEmpty() ? e : "Failed");
+        }
         if (st == "queued") return "Waiting"; if (st == "merging" || st == "muxing") return "Assembling";
         return "Downloading";
     }
@@ -253,7 +259,25 @@ struct ProgressDialog::Impl {
         st = rec.value("status").toString();
         if ((ph == "merging" || ps == "merging" || ps == "muxing") && st != "paused" && st != "error" && st != "complete") { rec["status"] = "merging"; st = "merging"; }
         const QString name = rec.value("fileName").toString("Download");
-        w->setCaption(name); fileName->setText(name); fileName->setToolTip(name); state->setText(statusText());
+        w->setCaption(name); fileName->setText(name); fileName->setToolTip(name);
+        const char* prevColor = state->property("c").toString() == "danger" ? "danger" : "t1";
+        const char* nextColor = st == "error" ? "danger" : "t1";
+        if (qstrcmp(prevColor, nextColor) != 0) {
+            state->setProperty("c", nextColor);
+            state->style()->unpolish(state);
+            state->style()->polish(state);
+        }
+        const QString prevState = state->text();
+        const QString nextState = statusText();
+        state->setText(nextState);
+        if (st == "error") {
+            const QString rawErr = rec.value("error").toString();
+            state->setToolTip(rawErr.isEmpty() ? nextState : (nextState == rawErr ? rawErr : nextState + "\n" + rawErr));
+            if (prevState != nextState) fit();
+        } else {
+            state->setToolTip(QString());
+            if (prevState != nextState && w->isVisible()) fit();
+        }
         const bool merging = ph == "merging" || ps == "merging" || ps == "muxing" || st == "merging" || st == "muxing";
         const double saved = rec.value("fileSize").toDouble() + rec.value("audioSize").toDouble();
         const double reported = pr.value("total").toDouble();
@@ -339,7 +363,7 @@ ProgressDialog::ProgressDialog(Store* st, const QString& id) : FramelessWindow(p
       d->copy = new CopyBtn(26, 16); nh->addWidget(d->copy); v->addWidget(nr); v->addSpacing(6);
       auto* g = new QGridLayout; g->setHorizontalSpacing(8); g->setVerticalSpacing(2); g->setContentsMargins(0, 0, 0, 0);
       auto row = [&](int r, QLabel* k, QLabel* val) { g->addWidget(k, r, 0); g->addWidget(val, r, 1); k->setFixedWidth(110); };
-      d->state = makeLabel("Downloading", 12, 400, "t1"); d->sizeLbl = makeLabel("File size", 12, 400, "t2"); d->fileSize = makeLabel("\xE2\x80\x94", 12, 400, "t1");
+      d->state = makeLabel("Downloading", 12, 400, "t1"); d->state->setWordWrap(true); d->sizeLbl = makeLabel("File size", 12, 400, "t2"); d->fileSize = makeLabel("\xE2\x80\x94", 12, 400, "t1");
       d->recvLbl = makeLabel("Downloaded", 12, 400, "t2"); d->received = makeLabel("\xE2\x80\x94", 12, 400, "t1"); d->speed = makeLabel("\xE2\x80\x94", 12, 400, "t1");
       d->left = makeLabel("\xE2\x80\x94", 12, 400, "t1"); d->resume = makeLabel("Yes", 12, 400, "t1");
       row(0, makeLabel("Status", 12, 400, "t2"), d->state); row(1, d->sizeLbl, d->fileSize); row(2, d->recvLbl, d->received);
@@ -409,7 +433,7 @@ ProgressDialog::ProgressDialog(Store* st, const QString& id) : FramelessWindow(p
     connect(d->mainBtn, &QAbstractButton::clicked, this, [this] {
         const QString st = d->rec.value("status").toString();
         if (st == "complete") { if (!d->filePath.isEmpty()) d->b->send("download:open-file", d->filePath); return; }
-        if (st == "paused" || st == "error") { d->userHold = false; d->rec["status"] = "downloading"; d->rec["error"] = ""; d->rec["errorTitle"] = ""; d->render(d->rec.value("progress").toObject()); d->b->send("download:resume", d->id); }
+        if (st == "paused" || st == "error") { d->userHold = false; d->rec["status"] = "downloading"; d->rec["error"] = ""; d->rec["errorBody"] = ""; d->rec["errorKind"] = ""; d->rec["errorTitle"] = ""; d->render(d->rec.value("progress").toObject()); d->b->send("download:resume", d->id); }
         else { d->userHold = true; d->rec["status"] = "paused"; d->b->send("download:pause", d->id); d->render(d->rec.value("progress").toObject()); }
     });
     connect(d->cancelBtn, &QAbstractButton::clicked, this, [this] {
@@ -430,24 +454,22 @@ ProgressDialog::ProgressDialog(Store* st, const QString& id) : FramelessWindow(p
         if (ch == "download:progress") {
             if (d->userHold) return;
             QString st = d->rec.value("status").toString();
-            if (st == "complete") { if (o.value("status").toString() == "downloading" || (o.contains("percent") && o.value("percent").toDouble() < 100)) d->rec["status"] = "downloading"; else return; }
-            if (d->rec.value("status").toString() != "paused") {
-                if (o.value("phase").toString() == "merging" || o.value("status").toString() == "merging" || o.value("status").toString() == "muxing") d->rec["status"] = "merging";
-                else if (d->rec.value("status").toString() != "error" && d->rec.value("status").toString() != "merging") d->rec["status"] = "downloading";
-            }
+            if (st == "complete" || st == "error" || st == "paused" || st == "cancelled") return;
+            if (o.value("phase").toString() == "merging" || o.value("status").toString() == "merging" || o.value("status").toString() == "muxing") d->rec["status"] = "merging";
+            else if (d->rec.value("status").toString() != "merging") d->rec["status"] = "downloading";
             d->rec["progress"] = o; d->queuePaint(o);
         } else if (ch == "download:metadata") {
             for (const char* k : {"url", "fileName", "fileSize", "duration"}) if (!o.value(k).isUndefined() && !o.value(k).toVariant().toString().isEmpty()) d->rec[k] = o.value(k);
             if (o.contains("resumable")) d->rec["resumable"] = o.value("resumable").toBool();
             d->render(d->rec.value("progress").toObject());
         } else if (ch == "download:paused") { d->userHold = true; d->applyStatus("paused"); }
-        else if (ch == "download:resumed") { d->userHold = false; d->rec["error"] = ""; d->rec["errorTitle"] = ""; d->applyStatus("downloading"); }
+        else if (ch == "download:resumed") { d->userHold = false; d->rec["error"] = ""; d->rec["errorBody"] = ""; d->rec["errorKind"] = ""; d->rec["errorTitle"] = ""; d->applyStatus("downloading"); }
         else if (ch == "download:complete") {
             d->filePath = o.value("path").toString(d->filePath); d->rec["path"] = d->filePath; d->rec["status"] = "complete";
             QJsonObject pr = d->rec.value("progress").toObject(); pr["percent"] = 100; d->rec["progress"] = pr; d->render(pr);
             d->state->setText("Complete"); d->left->setText("0 sec"); d->mainBtn->setText("Open"); d->cancelBtn->setText("Close");
             QTimer::singleShot(450, this, [this] { d->b->send("progress:reveal-complete", d->id); close(); });
-        } else if (ch == "download:error") d->applyStatus("error", QJsonObject{{"error", o.value("error")}, {"errorTitle", o.value("errorTitle")}});
+        } else if (ch == "download:error") { d->applyStatus("error", QJsonObject{{"error", o.value("error")}, {"errorBody", o.value("errorBody")}, {"errorKind", o.value("errorKind")}, {"errorTitle", o.value("errorTitle")}}); d->fit(); }
     });
 
     if (d->rec.value("speedLimit").isObject()) { const QJsonObject sl = d->rec.value("speedLimit").toObject(); d->useLimit->setChecked(sl.value("enabled").toBool()); if (sl.value("kbps").toInt() > 0) d->limitKbps->setValue(sl.value("kbps").toInt()); d->limitKbps->setEnabled(d->useLimit->isChecked()); }
