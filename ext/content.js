@@ -441,7 +441,7 @@
     threadsRefreshTimer = setTimeout(() => {
       threadsRefreshTimer = 0;
       refreshThreadsMenus();
-    }, 300);
+    }, 120);
   }
 
   window.addEventListener('message', (event) => {
@@ -508,6 +508,10 @@
     }
     if (data.source === 'zdm-audio') {
       takePlayedAudio(data);
+      return;
+    }
+    if (data.source === 'zdm-x-media') {
+      takeXMedia(data.items);
       return;
     }
     if (data.source === 'zdm-player') { rememberTikTokPayload(data.text); return; }
@@ -647,6 +651,10 @@
 
   function isFacebook() {
     return /(^|\.)facebook\.com$/i.test(location.hostname);
+  }
+
+  function isYouTube() {
+    return /(^|\.)(youtube\.com|youtu\.be)$/i.test(location.hostname);
   }
 
   function isStoryPage() {
@@ -800,7 +808,7 @@
 
   function playlistExtra(video) {
     return {
-      listed: isX() && video ? listedUrls(video) : [],
+      listed: isX() && video ? (xMediaFormatsFor(video).length ? [] : listedUrls(video)) : [],
     };
   }
 
@@ -1010,7 +1018,7 @@
     const nodes = root.querySelectorAll(selector);
     for (const node of nodes) {
       const owner = node.closest && node.closest('article');
-      if (article && owner && owner !== article) continue;
+      if (article ? (owner && owner !== article) : owner) continue;
       return node;
     }
     return null;
@@ -1155,6 +1163,10 @@
   }
 
   function displayTitle(video) {
+    if (isYouTube() && video) {
+      const yt = youtubeCardInfo(video);
+      if (yt && yt.title) return yt.title;
+    }
     const known = knownIdentity(video);
     return (known && known.title) || '';
   }
@@ -1247,7 +1259,73 @@
     return { maxVideos };
   }
 
+  const xMediaById = new Map();
+
+  function takeXMedia(items) {
+    if (!Array.isArray(items) || !items.length) return;
+    let added = false;
+    for (const item of items) {
+      if (!item || !Array.isArray(item.ids) || !Array.isArray(item.formats) || !item.formats.length) continue;
+      for (const rawId of item.ids) {
+        const id = String(rawId || '');
+        if (!/^\d{10,}$/.test(id)) continue;
+        xMediaById.delete(id);
+        xMediaById.set(id, { formats: item.formats, duration: Number(item.duration) || 0 });
+        while (xMediaById.size > 120) xMediaById.delete(xMediaById.keys().next().value);
+        added = true;
+      }
+    }
+    if (!added || !isX()) return;
+    for (const entry of tracked.values()) {
+      if (!entry || !entry.video || !entry.menu || !entry.menu.classList.contains('zdm-menu-open')) continue;
+      if (entry.menu.querySelector('.zdm-spinner')) {
+        const formats = xMediaFormatsFor(entry.video);
+        if (formats.length) buildQualityMenu(entry, formats, entry.pageTitle || '', null);
+      }
+    }
+  }
+
+  function xVideoMediaIds(video) {
+    const out = [];
+    const push = (val) => {
+      const m = String(val || '').match(/\d{10,}/g);
+      if (!m) return;
+      for (const id of m) {
+        if (out.indexOf(id) === -1) out.push(id);
+      }
+    };
+    if (!video) return out;
+    for (const u of listedUrls(video)) push(u);
+    push(video.poster || (video.getAttribute && video.getAttribute('poster')));
+    push(video.currentSrc || video.src || '');
+    const box = playerBox(video);
+    if (box && box.querySelectorAll) {
+      const nodes = box.querySelectorAll('img[src], source[src], video[poster], [style]');
+      for (let i = 0; i < nodes.length && i < 20; i++) {
+        push(nodes[i].getAttribute && (nodes[i].getAttribute('src') || nodes[i].getAttribute('poster') || nodes[i].getAttribute('style')));
+      }
+    }
+    return out;
+  }
+
+  function xMediaFormatsFor(video) {
+    if (!isX() || !video || !xMediaById.size) return [];
+    for (const id of xVideoMediaIds(video)) {
+      const hit = xMediaById.get(id);
+      if (hit && Array.isArray(hit.formats) && hit.formats.length) return hit.formats;
+    }
+    return [];
+  }
+
+  function videoDurationSec(video) {
+    if (!video) return 0;
+    const d = Number(video.duration);
+    return Number.isFinite(d) && d > 0 && d < 864000 ? Math.round(d) : 0;
+  }
+
   function xPageFormats(video) {
+    const direct = xMediaFormatsFor(video);
+    if (direct.length) return direct;
     const rules = xRules();
     if (!rules) return [];
     const listed = listedUrls(video);
@@ -1677,6 +1755,19 @@
     return rows;
   }
 
+  function isDirectStreamFormat(fmt) {
+    return !!(fmt && fmt.url && !/^blob:/i.test(fmt.url) &&
+      /^(mp4|m4a|mp3|wav|flac|ogg|webm|mkv|mov)$/i.test(fmt.ext || '') &&
+      !/\.(m3u8|mpd)(\?|#|$)|\/master\.m3u8|\/urlset\/|\/manifest\/hls|\/hls_playlist/i.test(fmt.url));
+  }
+
+  function hasDirectPlayable(formats) {
+    if (!Array.isArray(formats) || !formats.length) return false;
+    const direct = formats.filter(isDirectStreamFormat);
+    if (direct.some((f) => f.hasVideo !== false && f.hasAudio !== false)) return true;
+    return direct.some((f) => f.hasVideo !== false) && direct.some((f) => f.hasAudio === true);
+  }
+
   function pageFormatsFor(video) {
     const own = ownAudioFormat(video);
     if (own) return [own];
@@ -1845,26 +1936,256 @@
     return '';
   }
 
+  const fbScriptIngested = new Set();
+  function ingestFacebookScripts() {
+    if (!isFacebook() || isStoryPage()) return;
+    try {
+      for (const node of document.scripts) {
+        const raw = node.textContent || '';
+        if (raw.length < 64 || raw.length > 2500000) continue;
+        if (!/browser_native_hd_url|playable_url|dash_manifest|progressive_url/i.test(raw)) continue;
+        const stamp = raw.length + ':' + raw.slice(0, 64) + ':' + raw.slice(-64);
+        if (fbScriptIngested.has(stamp)) continue;
+        fbScriptIngested.add(stamp);
+        if (fbScriptIngested.size > 64) fbScriptIngested.delete(fbScriptIngested.values().next().value);
+        send({ type: 'capture-ingest', site: 'facebook', pageUrl: location.href, body: raw });
+      }
+    } catch { /* ignore inaccessible script nodes */ }
+  }
+
+  function canonicalFacebookPost(href) {
+    if (!href) return '';
+    let abs = String(href);
+    try { abs = new URL(abs, location.href).href; } catch { return ''; }
+    if (!/(^|\.)(facebook\.com|fb\.watch)$/i.test(new URL(abs).hostname)) return '';
+    let m = abs.match(/facebook\.com\/reel\/(\d{5,})/i);
+    if (m) return 'https://www.facebook.com/reel/' + m[1] + '/';
+    m = abs.match(/facebook\.com\/(?:[^?#]*\/)?videos\/(?:[^/?#]+\/)?(\d{5,})/i);
+    if (m) return 'https://www.facebook.com/watch/?v=' + m[1];
+    m = abs.match(/facebook\.com\/(?:watch\/?|video\.php)?\?[^#]*\bv=(\d{5,})/i);
+    if (m) return 'https://www.facebook.com/watch/?v=' + m[1];
+    m = abs.match(/https?:\/\/(?:www\.)?fb\.watch\/([A-Za-z0-9_-]{4,})/i);
+    if (m) return 'https://fb.watch/' + m[1] + '/';
+    m = abs.match(/facebook\.com\/share\/(r|v|p)\/([A-Za-z0-9_-]{4,})/i);
+    if (m) return 'https://www.facebook.com/share/' + m[1] + '/' + m[2] + '/';
+    m = abs.match(/facebook\.com\/share\/([A-Za-z0-9_-]{6,})/i);
+    if (m) return 'https://www.facebook.com/share/' + m[1] + '/';
+    m = abs.match(/facebook\.com\/groups\/([^/?#]+)\/(?:posts|permalink)\/([A-Za-z0-9_.-]{5,})/i);
+    if (m) return 'https://www.facebook.com/groups/' + m[1] + '/posts/' + m[2] + '/';
+    m = abs.match(/facebook\.com\/([^/?#]+)\/posts\/([A-Za-z0-9_.-]{5,})/i);
+    if (m && !/^(help|privacy|settings|login|policies|about|hashtag|events|watch|reel|reels|groups|marketplace|gaming|stories)$/i.test(m[1])) {
+      return 'https://www.facebook.com/' + m[1] + '/posts/' + m[2] + '/';
+    }
+    if (/facebook\.com\/permalink\.php\?/i.test(abs) && /[?&]story_fbid=/.test(abs)) return abs.split('#')[0];
+    return '';
+  }
+
+  function quickXStatusUrl(video) {
+    if (!isX() || !video) return '';
+    let node = video;
+    let best = '';
+    let bestScore = 999;
+    const article = video.closest && video.closest('article');
+    for (let depth = 0; depth < 24 && node && node !== document.body && node !== document.documentElement; depth++) {
+      if (depth && (!article || !node.contains(article)) && node.querySelectorAll && node.querySelectorAll('video').length > 1) break;
+      if (node.querySelectorAll) {
+        for (const link of node.querySelectorAll('a[href]')) {
+          const url = canonicalSocial(link.href || link.getAttribute('href') || '');
+          if (!url || url.indexOf('://x.com/') === -1) continue;
+          const dist = linkDistance(link, video);
+          const timed = !!(link.querySelector && link.querySelector('time'));
+          const score = dist + (timed ? -20 : 0);
+          if (score < bestScore) {
+            bestScore = score;
+            best = url;
+          }
+        }
+      }
+      if (article && node === article) break;
+      node = node.parentElement;
+    }
+    return best || canonicalSocial(location.href);
+  }
+
+  function probeFacebookVideo(video) {
+    if (!isFacebook() || !video || !video.dispatchEvent) return;
+    try { video.dispatchEvent(new CustomEvent('zdm-fb-probe', { bubbles: false })); } catch {}
+  }
+
+  function quickFacebookPostUrl(video) {
+    if (!isFacebook() || !video) return '';
+    probeFacebookVideo(video);
+    const hinted = canonicalFacebookPost(video.getAttribute && video.getAttribute('data-zdm-fb-url'));
+    if (hinted) return hinted;
+    let node = video;
+    let directBest = '';
+    let directScore = 999;
+    let postBest = '';
+    let postScore = 999;
+    const article = video.closest && video.closest('[role="article"], article');
+    for (let depth = 0; depth < 26 && node && node !== document.body && node !== document.documentElement; depth++) {
+      if (depth && node !== article && node.querySelectorAll && node.querySelectorAll('video').length > 1) {
+        if (!article || node.contains(article)) break;
+      }
+      if (node.querySelectorAll) {
+        for (const link of node.querySelectorAll('a[href]')) {
+          const url = canonicalFacebookPost(link.href || link.getAttribute('href') || '');
+          if (!url) continue;
+          const dist = linkDistance(link, video);
+          const timed = !!(link.querySelector && link.querySelector('time, abbr'));
+          const score = dist + (timed ? -20 : 0);
+          if (/\/reel\/|\/watch\/\?v=|fb\.watch\//i.test(url)) {
+            if (score < directScore) { directScore = score; directBest = url; }
+          } else if (score < postScore) {
+            postScore = score; postBest = url;
+          }
+        }
+      }
+      if (article && node === article) break;
+      node = node.parentElement;
+    }
+    if (directBest) return directBest;
+    if (postBest) return postBest;
+    const fbId = video.getAttribute && video.getAttribute('data-zdm-fb-id');
+    if (fbId && /^\d{6,}$/.test(fbId)) return 'https://www.facebook.com/watch/?v=' + fbId;
+    return canonicalFacebookPost(location.href);
+  }
+
+  function fbCardText(video) {
+    const root = (video && video.closest && video.closest('[role="article"], article')) || climbBox(video, 20);
+    if (!root || !root.querySelector) return { author: '', caption: '' };
+    if (root.querySelectorAll && root.querySelectorAll('video').length > 2) return { author: '', caption: '' };
+    let author = '';
+    for (const sel of ['[data-ad-rendering-role="profile_name"] a', 'h2 a', 'h3 a', 'h4 a', 'strong a']) {
+      const el = root.querySelector(sel);
+      const txt = el ? cleanLabel(el.textContent) : '';
+      if (txt && txt.length <= 60 && !genericPageTitle(txt)) { author = txt; break; }
+    }
+    let caption = '';
+    for (const sel of ['[data-ad-rendering-role="story_message"]', '[data-ad-preview="message"]', '[data-testid="post_message"]']) {
+      const el = root.querySelector(sel);
+      const txt = el ? cleanLabel(el.textContent) : '';
+      if (txt && !genericPageTitle(txt) && !socialChrome(txt)) { caption = txt.slice(0, 140); break; }
+    }
+    if (!caption) caption = readableCaption(root, video, author);
+    return { author, caption };
+  }
+
+  function youtubeVideoUrl(raw) {
+    if (!raw) return '';
+    let parsed;
+    try { parsed = new URL(String(raw), location.href); } catch { return ''; }
+    if (!/(^|\.)(youtube\.com|youtu\.be)$/i.test(parsed.hostname)) return '';
+    if (/(^|\.)youtu\.be$/i.test(parsed.hostname)) {
+      const id = parsed.pathname.split('/').filter(Boolean)[0] || '';
+      return /^[\w-]{6,}$/.test(id) ? 'https://www.youtube.com/watch?v=' + id : '';
+    }
+    const v = parsed.searchParams.get('v');
+    if (v && /^[\w-]{6,}$/.test(v)) return 'https://www.youtube.com/watch?v=' + v;
+    const sm = parsed.pathname.match(/^\/(shorts|live)\/([\w-]{6,})/i);
+    if (sm) return 'https://www.youtube.com/' + sm[1].toLowerCase() + '/' + sm[2];
+    return '';
+  }
+
+  function youtubeCardTitle(root) {
+    if (!root || !root.querySelector) return '';
+    for (const sel of [
+      '#video-title',
+      '#video-title-link',
+      'a.yt-lockup-metadata-view-model__title',
+      'a.ytp-title-link',
+      'h3 a[href]',
+      'a#thumbnail[title]',
+    ]) {
+      const el = root.querySelector(sel);
+      if (!el) continue;
+      const text = cleanLabel(el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent || '');
+      if (text && !/^(youtube|shorts|watch)$/i.test(text)) return text;
+    }
+    return '';
+  }
+
+  function youtubeCardInfo(video) {
+    if (!isYouTube() || !video || !video.closest) return null;
+    const isPreview = !!video.closest('#inline-preview-player, ytd-video-preview');
+    const isItemPage = /^\/(?:watch|shorts|live)(?:\/|$|\?)/i.test(location.pathname || '');
+    if (!isPreview && isItemPage) return null;
+    const cardSel = 'ytd-video-renderer, ytd-rich-item-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, ytd-reel-item-renderer, ytd-playlist-video-renderer, ytd-rich-grid-media, yt-lockup-view-model';
+    const roots = [];
+    const previewBox = video.closest('#inline-preview-player, ytd-video-preview');
+    if (previewBox) roots.push(previewBox);
+    const directCard = video.closest(cardSel);
+    if (directCard && roots.indexOf(directCard) === -1) roots.push(directCard);
+    try {
+      const r = video.getBoundingClientRect();
+      if (r.width >= 40 && r.height >= 40) {
+        const cx = Math.min(Math.max(r.left + r.width / 2, 1), (window.innerWidth || 2) - 1);
+        const cy = Math.min(Math.max(r.top + r.height / 2, 1), (window.innerHeight || 2) - 1);
+        const stack = document.elementsFromPoint(cx, cy) || [];
+        for (const el of stack) {
+          if (!el || isExtensionUi(el)) continue;
+          const card = el.closest && el.closest(cardSel);
+          if (card && roots.indexOf(card) === -1) roots.push(card);
+          if (el.tagName === 'A' && el.getAttribute('href') && roots.indexOf(el) === -1) roots.push(el);
+        }
+      }
+    } catch {}
+    for (const root of roots) {
+      if (!root) continue;
+      if (root.tagName === 'A') {
+        const u = youtubeVideoUrl(root.href || root.getAttribute('href'));
+        if (u) {
+          const parentCard = root.closest && root.closest(cardSel);
+          return { url: u, title: youtubeCardTitle(parentCard || root.parentElement) || cleanLabel(root.getAttribute('title') || '') };
+        }
+        continue;
+      }
+      if (!root.querySelectorAll) continue;
+      for (const a of root.querySelectorAll('a[href]')) {
+        const u = youtubeVideoUrl(a.href || a.getAttribute('href'));
+        if (u) {
+          return { url: u, title: youtubeCardTitle(root) || cleanLabel(a.getAttribute('title') || a.textContent || '') };
+        }
+      }
+    }
+    return null;
+  }
+
   function cardSnapshot(video) {
     const links = [];
     const seen = new Set();
+    const pushLink = (link, depthFallback) => {
+      const href = link.href || (link.getAttribute && link.getAttribute('href')) || '';
+      if (!href || href.indexOf('javascript:') === 0 || href === '#' || seen.has(href)) return;
+      seen.add(href);
+      links.push({
+        href,
+        dist: depthFallback != null ? depthFallback : linkDistance(link, video),
+        timed: !!(link.querySelector && link.querySelector('time, abbr')),
+      });
+    };
+    const fbArticle = isFacebook() && video && video.closest ? video.closest('[role="article"], article') : null;
+    const xArticle = isX() && video && video.closest ? video.closest('article') : null;
+    const maxDepth = isFacebook() ? 24 : (isX() ? 20 : 12);
+    if (isFacebook() && video) {
+      probeFacebookVideo(video);
+      const directUrl = video.getAttribute && video.getAttribute('data-zdm-fb-url');
+      if (directUrl && !seen.has(directUrl)) {
+        seen.add(directUrl);
+        links.push({ href: directUrl, dist: 0, timed: true });
+      }
+    }
     let node = video;
-    for (let depth = 0; depth < 12 && node && node !== document.body && node !== document.documentElement; depth++) {
+    for (let depth = 0; depth < maxDepth && node && node !== document.body && node !== document.documentElement; depth++) {
       if (node.querySelectorAll) {
-        if (depth && node.querySelectorAll('video').length > 1) break;
+        const allowMulti = (fbArticle && node !== fbArticle && !node.contains(fbArticle)) ? false : (node === fbArticle || node === xArticle);
+        if (depth && !allowMulti && node.querySelectorAll('video').length > 1) break;
         for (const link of node.querySelectorAll('a[href]')) {
-          const href = link.href || (link.getAttribute && link.getAttribute('href')) || '';
-          if (!href || href.indexOf('javascript:') === 0 || seen.has(href)) continue;
-          seen.add(href);
-          links.push({
-            href,
-            dist: linkDistance(link, video),
-            timed: !!(link.querySelector && link.querySelector('time, abbr')),
-          });
+          pushLink(link, null);
           if (links.length >= 24) break;
         }
       }
-      if (links.length >= 24) break;
+      if (links.length >= 24 || (fbArticle && node === fbArticle) || (xArticle && node === xArticle)) break;
       node = node.parentElement;
     }
     let caption = '';
@@ -1874,6 +2195,11 @@
     if (isX()) {
       caption = xCaption(video);
       author = xAuthor(video);
+    } else if (isFacebook()) {
+      id = (video && video.getAttribute && video.getAttribute('data-zdm-fb-id')) || '';
+      const info = fbCardText(video);
+      author = info.author;
+      caption = info.caption;
     } else if (isThreads()) {
       const root = threadsCard(video);
       author = profileHandle(root, video);
@@ -1904,9 +2230,63 @@
     return { links, caption: caption || '', author: author || '', id, heading };
   }
 
+  function syncRecycledEntry(entry) {
+    if (!entry || !entry.video) return false;
+    let changed = false;
+    if (isX()) {
+      const liveUrl = quickXStatusUrl(entry.video);
+      const prevUrl = (entry.identity && entry.identity.url) || entry._xUrl || '';
+      if (liveUrl && prevUrl && liveUrl !== prevUrl) {
+        const oldKey = keyFromUrl(prevUrl);
+        if (oldKey) qualityMem.delete(oldKey);
+        qualityMem.delete('dom:' + entry.id);
+        entry.identity = null;
+        entry.pageUrl = liveUrl;
+        entry.pageTitle = '';
+        cardResolveStamp.delete(entry.video);
+        const cap = xCaption(entry.video);
+        const who = xAuthor(entry.video);
+        if (cap && who) entry.pageTitle = cap.slice(0, 72) + ' by ' + who;
+        else if (cap || who) entry.pageTitle = cap || who;
+        changed = true;
+      }
+      if (liveUrl) entry._xUrl = liveUrl;
+    } else if (isFacebook()) {
+      const liveFb = quickFacebookPostUrl(entry.video);
+      const prevFb = (entry.identity && entry.identity.url) || entry._fbUrl || '';
+      if (liveFb && prevFb && liveFb !== prevFb) {
+        const oldKey = keyFromUrl(prevFb);
+        if (oldKey) qualityMem.delete(oldKey);
+        qualityMem.delete('dom:' + entry.id);
+        entry.identity = null;
+        entry.pageUrl = liveFb;
+        entry.pageTitle = '';
+        cardResolveStamp.delete(entry.video);
+        changed = true;
+      }
+      if (liveFb) entry._fbUrl = liveFb;
+    } else if (isYouTube()) {
+      const yt = youtubeCardInfo(entry.video);
+      if (yt && yt.url) {
+        if (entry._ytUrl && entry._ytUrl !== yt.url) {
+          const oldKey = keyFromUrl(entry._ytUrl);
+          if (oldKey) qualityMem.delete(oldKey);
+          qualityMem.delete('dom:' + entry.id);
+          changed = true;
+        }
+        entry._ytUrl = yt.url;
+        entry.pageUrl = yt.url;
+        if (yt.title) entry.pageTitle = yt.title;
+      }
+    }
+    return changed;
+  }
+
   function askCardResolve(entry) {
     const site = captureSite();
     if (!site || !entry || !entry.video) return;
+    syncRecycledEntry(entry);
+    if (isFacebook() && !isStoryPage()) ingestFacebookScripts();
     const card = cardSnapshot(entry.video);
     const stamp = [site, location.href, card.id, card.caption, card.author, card.links.map((link) => link.href).join('\n')].join('\n');
     if (cardResolveStamp.get(entry.video) === stamp) return;
@@ -1938,21 +2318,46 @@
   }
 
   function pageUrlFor(video) {
+    if (isYouTube()) {
+      const yt = youtubeCardInfo(video);
+      if (yt && yt.url) return yt.url;
+    }
     const known = knownIdentity(video);
     if (known && known.url && !(isFacebook() && isStoryPage())) return known.url;
-    if (isFacebook() && isStoryPage()) return visibleFacebookStoryUrl() || location.href;
+    if (isX()) {
+      const liveX = quickXStatusUrl(video);
+      if (liveX) return liveX;
+    }
+    if (isFacebook()) {
+      if (isStoryPage()) return visibleFacebookStoryUrl() || location.href;
+      const liveFb = quickFacebookPostUrl(video);
+      if (liveFb) return liveFb;
+    }
     return location.href;
   }
 
   function postUrlFor(video) {
+    if (isYouTube()) {
+      const yt = youtubeCardInfo(video);
+      if (yt && yt.url) return yt.url;
+    }
     const known = knownIdentity(video);
     if (known && known.url && !isStoryPage()) return known.url;
+    if (isX()) return quickXStatusUrl(video) || null;
+    if (isFacebook() && !isStoryPage()) return quickFacebookPostUrl(video) || null;
     return null;
   }
 
   function mediaKey(video) {
     const own = ownAudioFormat(video);
     if (own && own.url) return 'audio:' + own.url.split('#')[0];
+    if (isYouTube()) {
+      const yt = youtubeCardInfo(video);
+      if (yt && yt.url) {
+        const yk = keyFromUrl(yt.url);
+        if (yk) return yk;
+      }
+    }
     const known = knownIdentity(video);
     if (known && known.url && !isStoryPage()) {
       const keyed = keyFromUrl(known.url);
@@ -1972,10 +2377,17 @@
       if (story && storyVisible(video)) return story;
       return 'dom:' + (video.getAttribute('__zdm_id__') || '');
     }
-    if (isX() || isThreads()) return 'dom:' + (video.getAttribute('__zdm_id__') || '');
+    if (isX()) {
+      const liveX = keyFromUrl(quickXStatusUrl(video));
+      if (liveX) return liveX;
+      return 'dom:' + (video.getAttribute('__zdm_id__') || '');
+    }
+    if (isThreads()) return 'dom:' + (video.getAttribute('__zdm_id__') || '');
     if (isFacebook()) {
       const reel = facebookReelKey(video);
       if (reel) return reel;
+      const liveFb = keyFromUrl(quickFacebookPostUrl(video));
+      if (liveFb) return liveFb;
       return 'dom:' + (video.getAttribute('__zdm_id__') || '');
     }
     let el = video;
@@ -2038,17 +2450,33 @@
 
   const srcObserver = new MutationObserver((mutations) => {
     for (const m of mutations) {
-      if (m.attributeName === 'src' || m.attributeName === 'currentSrc') {
-        const id = parseInt(m.target.getAttribute('__zdm_id__'));
+      const name = m.attributeName;
+      if (name === 'src' || name === 'currentSrc' || name === 'poster' || name === 'data-zdm-lists' || name === 'data-zdm-fb-id') {
+        const id = parseInt(m.target.getAttribute('__zdm_id__'), 10);
         const entry = tracked.get(id);
-        if (entry) {
+        if (!entry) continue;
+        const recycled = syncRecycledEntry(entry);
+        const xHasDirect = isX() && xMediaFormatsFor(entry.video).length > 0;
+        const ytUrlNow = isYouTube() ? (postUrlFor(entry.video) || '') : '';
+        const ytChanged = isYouTube() && !!ytUrlNow && ytUrlNow !== (entry._lastYtUrl || '');
+        if (ytUrlNow) entry._lastYtUrl = ytUrlNow;
+        const resetCache = recycled || (isX() ? (!xHasDirect && name === 'data-zdm-lists') : (isYouTube() ? ytChanged : (name === 'data-zdm-lists' || name === 'data-zdm-fb-id' || isFacebook())));
+        const key = mediaKey(entry.video);
+        if (resetCache) qualityMem.delete(key);
+        if (name === 'data-zdm-fb-id' && isFacebook()) askCardResolve(entry);
+        if (name === 'src' || name === 'currentSrc' || recycled || ((name === 'data-zdm-lists' || name === 'poster') && !xHasDirect && (!isYouTube() || ytChanged) && (entry.id === activeId || entry.visible))) {
           send({
             type: 'video-src-changed',
+            resetCache,
             zdmId: id,
-            cacheKey: mediaKey(entry.video),
+            cacheKey: key,
             src: entry.video.currentSrc || entry.video.src || '',
             pageUrl: pageUrlFor(entry.video),
             postUrl: postUrlFor(entry.video),
+            duration: videoDurationSec(entry.video),
+            pageTitle: entry.pageTitle,
+            pageFormats: pageFormatsFor(entry.video),
+            ...playlistExtra(entry.video),
           });
         }
       }
@@ -2135,7 +2563,7 @@
       if (!entry || entry.video.paused) return;
       entry._lastPlayPage = '';
       onVideoPlay(entry);
-    }, 300);
+    }, 120);
   }
 
   function onBackgroundMessage(msg) {
@@ -2159,9 +2587,36 @@
         break;
       }
       case 'capture-ingested': {
-        if (msg.site !== 'instagram') break;
-        igStoreGen += 1;
-        refreshOwnedMenus();
+        if (msg.site === 'instagram') {
+          igStoreGen += 1;
+          refreshOwnedMenus();
+          break;
+        }
+        if (msg.site === 'facebook') {
+          refreshOwnedMenus();
+          const active = activeId != null ? tracked.get(activeId) : null;
+          if (active && active.video && !isStoryPage()) {
+            const key = mediaKey(active.video);
+            const have = qualityMem.get(key);
+            if (!have || !have.formats || !have.formats.length) {
+              send({
+                type: 'video-found',
+                zdmId: active.id,
+                cacheKey: key,
+                src: mediaSrc(active.video) || active.video.currentSrc || active.video.src || '',
+                poster: active.video.poster || '',
+                pageUrl: pageUrlFor(active.video),
+                postUrl: postUrlFor(active.video),
+                pageTitle: active.pageTitle,
+                tagName: active.pinned ? 'audio' : active.video.tagName.toLowerCase(),
+                pageFormats: pageFormatsFor(active.video),
+                pageTranscript: active.transcript,
+                frameId: window.self !== window.top ? 1 : 0,
+                ...playlistExtra(active.video),
+              });
+            }
+          }
+        }
         break;
       }
       case 'capture-formats': {
@@ -2207,6 +2662,7 @@
           if (cardResolveStamp.get(entry.video) === pending.stamp) cardResolveStamp.delete(entry.video);
           return;
         }
+        const prevUrl = (entry.identity && entry.identity.url) || '';
         entry.identity = { url: identity.url || '', title: identity.title || '' };
         if (identity.title) {
           entry.pageTitle = identity.title;
@@ -2224,6 +2680,26 @@
           if (pending.site === 'facebook') pageScriptCollect = msg.collect;
           if (pending.site === 'x') xCollect = msg.collect;
         }
+        if (identity.url && identity.url !== prevUrl && (pending.site === 'x' || pending.site === 'facebook') && !isStoryPage()) {
+          qualityMem.delete('dom:' + entry.id);
+          if (entry.id === activeId && entry.visible) {
+            const key = mediaKey(entry.video);
+            send({
+              type: 'video-playing',
+              resetCache: true,
+              playGen: entry.playGen || playGen,
+              zdmId: entry.id,
+              cacheKey: key,
+              src: entry.video.currentSrc || entry.video.src || '',
+              pageUrl: postUrlFor(entry.video) || pageUrlFor(entry.video),
+              postUrl: postUrlFor(entry.video),
+              pageTitle: entry.pageTitle || docTitle(),
+              pageFormats: pageFormatsFor(entry.video),
+              pageTranscript: findTranscript(entry.video),
+              ...playlistExtra(entry.video),
+            });
+          }
+        }
         break;
       }
       case 'qualities': {
@@ -2236,9 +2712,14 @@
         if (!entry || (!entry.pinned && entry.id !== activeId && !(entry.menu && entry.menu.classList.contains('zdm-menu-open'))) || stale) return;
         if (msg.transcript && msg.transcript.url) entry.transcript = msg.transcript;
         let formats = msg.formats;
-        if ((!formats || !formats.length) && entry.video && (isInstagram() || isThreads() || (isFacebook() && isStoryPage()))) {
-          const local = pageFormatsFor(entry.video);
-          if (local.length) formats = local;
+        if ((!formats || !formats.length) && entry.video) {
+          if (isInstagram() || isThreads() || (isFacebook() && isStoryPage())) {
+            const local = pageFormatsFor(entry.video);
+            if (local.length) formats = local;
+          } else if (isFacebook() || isX()) {
+            const local = pageFormatsFor(entry.video);
+            if (hasDirectPlayable(local)) formats = local;
+          }
         }
         if (entry.framed) {
           tellParent(entry, 'formats', { formats: formats || [], title: msg.title || '', transcript: entry.transcript || null, menu: usableMenu(msg.menu) });
@@ -2392,7 +2873,19 @@
         return;
       }
 
-      const remembered = qualityMem.get(mediaKey(video));
+      syncRecycledEntry(entry);
+      let remembered = qualityMem.get(mediaKey(video));
+      if (isX() && remembered && remembered.formats && remembered.formats.length) {
+        const listed = listedUrls(video);
+        const listedIds = listed.map((u) => (String(u).match(/\d{10,}/) || [])[0]).filter(Boolean);
+        if (listedIds.length) {
+          const cachedIds = remembered.formats.map((f) => (String((f && f.url) || '').match(/\d{10,}/) || [])[0]).filter(Boolean);
+          if (cachedIds.length && !cachedIds.some((cid) => listedIds.indexOf(cid) !== -1)) {
+            qualityMem.delete(mediaKey(video));
+            remembered = null;
+          }
+        }
+      }
       const fromApp = remembered && (remembered.formats || []).some((fmt) => fmt && typeof fmt.complete === 'boolean');
       const appReady = !!(fromApp && remembered.formats.some((fmt) => fmt.complete));
       const resolvedMenu = !fromApp && remembered && (remembered.formats || []).some((fmt) => /^(ts|mp4|m4a|mp3|wav|flac|ogg|webm|mkv)$/i.test(fmt.ext || '') && !/master\.m3u8|\/urlset\//i.test(fmt.url || ''));
@@ -2412,24 +2905,35 @@
         return;
       }
 
+      askCardResolve(entry);
+      const clickFormats = freshSite ? freshThreads : pageFormatsFor(video);
+      const clickCacheKey = mediaKey(video);
+      const directReady = hasDirectPlayable(clickFormats);
       if (framed) {
         entry.framed = true;
-        tellParent(entry, 'wait');
+        if (directReady) {
+          tellParent(entry, 'formats', { formats: clickFormats, title: entry.pageTitle || '', transcript: findTranscript(video) || null, menu: appMenuFor(video) });
+        } else {
+          tellParent(entry, 'wait');
+        }
+      } else if (directReady) {
+        buildQualityMenu(entry, clickFormats, entry.pageTitle || '', appMenuFor(video));
+        menu.classList.add('zdm-menu-open');
       } else {
         showMenuSpinner(menu);
         menu.classList.add('zdm-menu-open');
       }
 
-      askCardResolve(entry);
-      const clickFormats = freshSite ? freshThreads : pageFormatsFor(video);
+      if (isFacebook() || (isX() && !directReady)) qualityMem.delete(clickCacheKey);
       const sent = askQualities({
         type: 'get-qualities',
         zdmId: id,
         playGen: entry.playGen || 0,
-        cacheKey: mediaKey(video),
+        cacheKey: clickCacheKey,
         src: mediaSrc(video) || video.currentSrc || video.src || '',
         pageUrl: pageUrlFor(video),
         postUrl: postUrlFor(video),
+        duration: videoDurationSec(video),
         cookies: document.cookie || '',
         tagName: isAudioAnchor(video) ? 'audio' : video.tagName.toLowerCase(),
         pageFormats: clickFormats,
@@ -2437,9 +2941,39 @@
         pageTitle: entry.pageTitle,
         ...playlistExtra(video),
       });
-      if (!sent && !framed) {
+      if (!sent && !framed && !directReady) {
         showMenuNote(menu, 'Extension reconnect failed. Refresh the page.');
       }
+    });
+
+    btn.addEventListener('pointerenter', () => {
+      const entry = tracked.get(id);
+      if (!entry) return;
+      syncRecycledEntry(entry);
+      askCardResolve(entry);
+      const hoverKey = mediaKey(video);
+      const existing = qualityMem.get(hoverKey);
+      if (existing && existing.formats && existing.formats.length) return;
+      const hoverFormats = pageFormatsFor(video);
+      const hoverSig = `${hoverKey}|${entry.playGen || 0}|${postUrlFor(video)}|${hoverFormats.length}`;
+      if (entry._hoverPreloadSig === hoverSig) return;
+      entry._hoverPreloadSig = hoverSig;
+      send({
+        type: 'video-found',
+        zdmId: id,
+        playGen: entry.playGen || 0,
+        cacheKey: hoverKey,
+        src: mediaSrc(video) || video.currentSrc || video.src || '',
+        pageUrl: pageUrlFor(video),
+        postUrl: postUrlFor(video),
+        duration: videoDurationSec(video),
+        cookies: document.cookie || '',
+        tagName: isAudioAnchor(video) ? 'audio' : video.tagName.toLowerCase(),
+        pageFormats: hoverFormats,
+        pageTranscript: findTranscript(video),
+        pageTitle: entry.pageTitle,
+        ...playlistExtra(video),
+      });
     });
 
     btn.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -2467,7 +3001,7 @@
     hideEntry(entry);
     observeElement(entry);
 
-    srcObserver.observe(video, { attributes: true, attributeFilter: ['src'] });
+    srcObserver.observe(video, { attributes: true, attributeFilter: ['src', 'poster', 'data-zdm-lists', 'data-zdm-fb-id'] });
 
     video.addEventListener('play', () => onVideoPlay(entry));
 
@@ -2529,11 +3063,44 @@
 
   function formatOptionLabel(fmt) {
     if (!fmt) return '';
-    if (fmt.label) return fmt.label;
-    const quality = String(fmt.quality || '').trim();
-    const ext = String(fmt.ext || '').trim();
-    if (quality && ext) return quality + ' ' + ext.toUpperCase();
-    return quality || ext || (fmt.hasAudio && !fmt.hasVideo ? 'Audio' : 'Video');
+    let text = fmt.label || '';
+    if (!text) {
+      const quality = String(fmt.quality || '').trim();
+      const ext = String(fmt.ext || '').trim();
+      text = quality && ext ? quality + ' ' + ext.toUpperCase() : (quality || ext || (fmt.hasAudio && !fmt.hasVideo ? 'Audio' : 'Video'));
+    }
+    const size = Number(fmt.filesize) || 0;
+    if (size > 0 && !/-\s*[\d.]+\s*(B|KB|MB|GB)\s*$/i.test(text)) text += ' - ' + formatSize(size);
+    return text;
+  }
+
+  function rememberSized(entry, lists) {
+    const known = new Map();
+    const take = (rows) => {
+      for (const fmt of rows || []) {
+        const size = Number(fmt && fmt.filesize) || 0;
+        if (fmt && fmt.url && size > 0) known.set(fmt.url, size);
+      }
+    };
+    take(entry && entry.sizedFormats);
+    if (entry && entry.video) {
+      const cached = qualityMem.get(mediaKey(entry.video));
+      if (cached) take(cached.formats);
+    }
+    for (const rows of lists) take(rows);
+    if (entry) entry.sizedFormats = [...known].map(([url, filesize]) => ({ url, filesize }));
+    return known;
+  }
+
+  function applyKnownSize(fmt, known) {
+    if (!fmt) return fmt;
+    const next = Object.assign({}, fmt);
+    const size = Number(next.filesize) || known.get(next.url) || 0;
+    if (size > 0) next.filesize = size;
+    if (size > 0 && next.label && !/-\s*[\d.]+\s*(B|KB|MB|GB)\s*$/i.test(next.label)) {
+      next.label = next.label + ' - ' + formatSize(size);
+    }
+    return next;
   }
 
   function markFor(fmt) {
@@ -2575,6 +3142,11 @@
         const badge = document.createElement('span');
         badge.className = `zdm-quality-badge ${mark.cls}`;
         badge.textContent = mark.text;
+        const paint = mark.cls === 'zdm-badge-audio'
+          ? ['#00e676', 'rgba(0, 230, 118, 0.2)']
+          : (mark.cls === 'zdm-badge-muxed' ? ['#ffab40', 'rgba(255, 171, 64, 0.2)'] : ['#00d4ff', 'rgba(0, 212, 255, 0.2)']);
+        badge.style.setProperty('color', paint[0], 'important');
+        badge.style.setProperty('background', paint[1], 'important');
         line.appendChild(badge);
       }
       return line;
@@ -3568,6 +4140,12 @@
       shownAudio = audioFormats;
       choices = shownVideo.length ? shownVideo : shownAudio;
     }
+    const knownSizes = rememberSized(entry, [shownVideo, shownAudio, choices, formats]);
+    shownVideo = shownVideo.map((fmt) => applyKnownSize(fmt, knownSizes));
+    shownAudio = shownAudio.map((fmt) => applyKnownSize(fmt, knownSizes));
+    choices = choices.map((fmt) => applyKnownSize(fmt, knownSizes));
+    videoFormats = shownVideo;
+    audioFormats = shownAudio;
 
     let qualitySelect = null;
     let audioSelect = null;
@@ -3784,13 +4362,18 @@
 
   function tightPlayer(video) {
     const vr = video.getBoundingClientRect();
+    const socialFeed = isX() || isFacebook() || isThreads() || isInstagram();
+    const maxDw = socialFeed ? 36 : 140;
+    const maxDh = socialFeed ? 48 : 240;
     let best = video;
     let node = video.parentElement;
     for (let i = 0; i < 8 && node && node !== document.body && node !== document.documentElement; i++) {
+      if (socialFeed && node.matches && node.matches('article, [role="article"]')) break;
+      if (isX() && node.querySelector && node.querySelector('[data-testid="tweetText"], [data-testid="User-Name"]')) break;
       const r = node.getBoundingClientRect();
       const dw = r.width - vr.width;
       const dh = r.height - vr.height;
-      if (dw < -8 || dh < -8 || dw > 140 || dh > 240) break;
+      if (dw < -8 || dh < -8 || dw > maxDw || dh > maxDh) break;
       best = node;
       node = node.parentElement;
     }
@@ -3799,6 +4382,13 @@
 
   function playerBox(video) {
     if (isAudioAnchor(video)) return audioAnchorBox(video);
+    if (isX() && video && video.closest) {
+      const box = video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+      if (box && (!box.querySelectorAll || box.querySelectorAll('video').length <= 1) && (!box.querySelector || !box.querySelector('[data-testid="tweetText"], [data-testid="User-Name"]'))) {
+        return box;
+      }
+      return tightPlayer(video);
+    }
     const mark = '.jwplayer, #vplayer, .video-js, .plyr, .plyr__video-wrapper, .html5-video-player, .player, [data-player]';
     let node = video;
     let known = null;
@@ -3836,10 +4426,10 @@
     return /adbd|overdiv|play_limit|adblock/.test(`${id} ${cls}`);
   }
 
-  function buttonTopOffset(boxTop, rectTop, btnH) {
+  function buttonTopOffset(boxTop, rectTop, btnH, insideTop = false) {
     const gap = 8;
     const viewH = window.innerHeight || 0;
-    let viewTop = boxTop - btnH - gap;
+    let viewTop = insideTop ? Math.max(boxTop, 0) + gap : (boxTop - btnH - gap);
     if (viewTop < gap) viewTop = Math.max(boxTop, 0) + gap;
     const limit = Math.max(gap, viewH - btnH - gap);
     if (viewTop > limit) viewTop = limit;
@@ -3867,8 +4457,11 @@
   // A feed video can stay on-screen under a chat or post dialog. The button
   // is painted above that dialog, so hide it unless the video itself is hit.
   function videoCovered(video) {
+    if (!video || typeof video.getBoundingClientRect !== 'function' || !document.contains(video)) return false;
     if (/(^|\.)tiktok\.com$/i.test(location.hostname)) return false;
-    const rect = video.getBoundingClientRect();
+    let rect;
+    try { rect = video.getBoundingClientRect(); }
+    catch { return false; }
     const viewW = window.innerWidth || 0;
     const viewH = window.innerHeight || 0;
     const visL = Math.max(rect.left, 0);
@@ -3894,7 +4487,9 @@
       if (el === video || el === box || box.contains(el) || el.contains(box) || el.contains(video) || video.contains(el)) {
         return false;
       }
-      const er = el.getBoundingClientRect();
+      let er;
+      try { er = el.getBoundingClientRect(); }
+      catch { continue; }
       if (er.width >= Math.min(rect.width, 80) * 0.55 && er.height >= Math.min(rect.height, 80) * 0.55) {
         return true;
       }
@@ -3943,19 +4538,24 @@
       if (target === entry) releaseIfCovered(entry);
       return;
     }
+    const recycled = syncRecycledEntry(target);
     const src = target.video.currentSrc || target.video.src || '';
     const page = location.href;
     const reelKey = facebookReelKey(target.video);
-    if (target.id === activeId && target.visible && src === target._lastPlaySrc && page === target._lastPlayPage && reelKey === (target._reelKey || '')) return;
+    const itemUrlNow = (isX() || isYouTube() || (isFacebook() && !isStoryPage())) ? (postUrlFor(target.video) || '') : '';
+    if (!recycled && target.id === activeId && target.visible && src === target._lastPlaySrc && page === target._lastPlayPage && reelKey === (target._reelKey || '') && itemUrlNow === (target._playItemUrl || '')) return;
     hardResetPlaying(target, src, page);
   }
 
   function hardResetPlaying(entry, src, page) {
+    syncRecycledEntry(entry);
+    askCardResolve(entry);
     playGen += 1;
     entry.playGen = playGen;
     entry._lastPlaySrc = src;
     entry._lastPlayPage = page;
     entry._reelKey = facebookReelKey(entry.video);
+    entry._playItemUrl = (isX() || isYouTube() || (isFacebook() && !isStoryPage())) ? (postUrlFor(entry.video) || '') : '';
     activeId = entry.id;
     for (const other of tracked.values()) {
       other.menu.replaceChildren();
@@ -3984,6 +4584,7 @@
       src,
       pageUrl: postUrl || pageUrlFor(entry.video),
       postUrl,
+      duration: videoDurationSec(entry.video),
       pageTitle: caption || entry.pageTitle || docTitle(),
       pageFormats: pageFormatsFor(entry.video),
       pageTranscript: findTranscript(entry.video),
@@ -4165,7 +4766,7 @@
         : String(Math.max(10, zBase + 2));
     }
     const btnH = entry.btn.offsetHeight || 36;
-    const offset = buttonTopOffset(box.top, rect.top, btnH);
+    const offset = buttonTopOffset(box.top, rect.top, btnH, !entry.pinned && isX());
     entry.btn.style.top = offset + 'px';
     if (entry.menu) entry.menu.style.top = (offset + btnH + 6) + 'px';
     entry.overlay.classList.add('zdm-visible');
@@ -4241,6 +4842,7 @@
 
   function scanForVideos() {
     if (!pageOn) return;
+    if (isFacebook() && !isStoryPage()) ingestFacebookScripts();
     if (bindPendingDirects()) {
       refreshThreadsMenus();
       refreshOwnedMenus();
@@ -4343,6 +4945,10 @@
       }
     }
     if (entry && document.contains(entry.video) && engagedVideo(entry.video) && onScreen(entry.video)) {
+      if (syncRecycledEntry(entry)) {
+        onVideoPlay(entry);
+        return;
+      }
       if (videoCovered(entry.video)) {
         if (entry.visible) hideEntry(entry);
       } else {
@@ -4633,9 +5239,11 @@
       scanForVideos();
       const best = focusedEntry();
       if (best) {
+        const recycled = syncRecycledEntry(best);
         const srcNow = best.video.currentSrc || best.video.src || '';
         const reelNow = facebookReelKey(best.video);
-        const moved = srcNow !== (best._lastPlaySrc || '') || (!!reelNow && reelNow !== (best._reelKey || ''));
+        const itemNow = (isX() || isYouTube() || (isFacebook() && !isStoryPage())) ? (postUrlFor(best.video) || '') : '';
+        const moved = recycled || srcNow !== (best._lastPlaySrc || '') || (!!reelNow && reelNow !== (best._reelKey || '')) || itemNow !== (best._playItemUrl || '');
         if (activeId !== best.id || !best.visible || !overlayMatchesVideo(best) || moved) {
           onVideoPlay(best);
         }

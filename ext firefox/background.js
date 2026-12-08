@@ -67,7 +67,7 @@ function pushSettings() {
     for (const port of ports) safePost(port, msg);
   }
 }
-const EXTRACT_TIMEOUT_MS = 28000;
+const EXTRACT_TIMEOUT_MS = 48000;
 
 const tabMedia = new Map();
 const tabPorts = new Map();
@@ -664,6 +664,7 @@ chrome.runtime.onConnect.addListener((port) => {
         preloadQualities(tabId, msg);
         break;
       case 'video-src-changed':
+        if (msg.resetCache) qualityCache.delete(qualityKey(tabId, msg));
         preloadQualities(tabId, msg);
         break;
       case 'get-qualities':
@@ -690,9 +691,53 @@ function storedPlaylists() {
   return playlists;
 }
 
+function hasDirectFormatsOnly(msg) {
+  const fmts = Array.isArray(msg && msg.pageFormats) ? msg.pageFormats : [];
+  if (!fmts.length) return false;
+  const listed = Array.isArray(msg && msg.listed) ? msg.listed : [];
+  if (listed.length || isPlaylistUrl(msg && msg.src)) return false;
+  return fmts.every((f) => f && f.url && !isPlaylistUrl(f.url));
+}
+
+function storedPlaylistsFor(msg) {
+  if (hasDirectFormatsOnly(msg)) return [];
+  const all = storedPlaylists();
+  const listed = Array.isArray(msg && msg.listed) ? msg.listed : [];
+  const fmts = Array.isArray(msg && msg.pageFormats) ? msg.pageFormats : [];
+  const targets = new Set();
+  const ids = new Set();
+  const addRef = (u) => {
+    if (!u) return;
+    targets.add(normalizeUrl(String(u)));
+    const m = String(u).match(/\d{10,}/g);
+    if (m) m.forEach((id) => ids.add(id));
+  };
+  listed.forEach(addRef);
+  fmts.forEach((f) => f && f.url && addRef(f.url));
+  if (msg && msg.src && !String(msg.src).startsWith('blob:')) addRef(msg.src);
+  if (targets.size || ids.size) {
+    const filtered = all.filter((item) => {
+      if (!item || !item.url) return false;
+      if (targets.has(normalizeUrl(item.url))) return true;
+      const m = String(item.url).match(/\d{10,}/g);
+      return !!(m && m.some((id) => ids.has(id)));
+    });
+    if (filtered.length || listed.length) return filtered;
+  }
+  return all;
+}
+
+function skipCookiesForRequest(extractUrl, msg) {
+  if (!extractUrl) return true;
+  if (/threads\.(?:com|net)\//i.test(extractUrl) || /instagram\.com\//i.test(extractUrl)) return true;
+  if (hasDirectFormatsOnly(msg) && !/youtube\.com|youtu\.be|tiktok\.com/i.test(extractUrl)) return true;
+  return false;
+}
+
 async function askFormats(tabId, msg) {
   const extractUrl = msg.postUrl || msg.pageUrl || '';
-  const sniffed = (getTabMedia(tabId) || []).slice(0, 80).map((item) => ({
+  const directSocial = hasDirectFormatsOnly(msg) && /facebook\.com|fb\.watch|instagram\.com|threads\.(?:com|net)|(?:^|\.|\/\/)(?:x|twitter)\.com/i.test(extractUrl);
+  const sniffed = directSocial ? [] : (getTabMedia(tabId) || []).slice(0, 80).map((item) => ({
     url: item.url,
     contentType: item.contentType || '',
     filesize: item.filesize || null,
@@ -704,10 +749,11 @@ async function askFormats(tabId, msg) {
     body: JSON.stringify({
       extractUrl,
       videoSrc: msg.src || '',
+      duration: Number(msg.duration) || 0,
       pageFormats: msg.pageFormats || [],
       sniffed,
-      cookies: await pageCookies(extractUrl),
-      playlists: storedPlaylists(),
+      cookies: skipCookiesForRequest(extractUrl, msg) ? '' : await pageCookies(extractUrl),
+      playlists: storedPlaylistsFor(msg),
       listed: Array.isArray(msg.listed) ? msg.listed : [],
       pageTranscript: msg.pageTranscript || null,
       qualityMode: quality.qualityMode,
@@ -719,6 +765,13 @@ async function askFormats(tabId, msg) {
   return res.json();
 }
 
+function formatRequestSig(msg) {
+  const fmtSig = (msg.pageFormats || []).map((f) => (f && f.url) || '').sort().join('|');
+  const listedSig = (msg.listed || []).map((u) => String(u || '')).sort().join('|');
+  const itemUrl = msg.postUrl || '';
+  return `${fmtSig}##${listedSig}##${itemUrl}`;
+}
+
 function preloadQualities(tabId, msg, port) {
   const key = qualityKey(tabId, msg);
   const videoSrc = msg.src || '';
@@ -727,7 +780,7 @@ function preloadQualities(tabId, msg, port) {
   const hasPageFormats = Array.isArray(msg.pageFormats) && msg.pageFormats.length;
   if (!extractUrl && !hasPageFormats) return;
 
-  const sig = (msg.pageFormats || []).map((f) => (f && f.url) || '').sort().join('|');
+  const sig = formatRequestSig(msg);
   const existing = qualityCache.get(key);
   if (existing && existing.sig === sig && (existing.status === 'loading' ||
      (existing.status === 'ready' && existing.formats && existing.formats.length))) {
@@ -735,28 +788,32 @@ function preloadQualities(tabId, msg, port) {
     return;
   }
 
-  qualityCache.set(key, { status: 'loading', formats: null, src: videoSrc, playGen: gen, cacheKey: msg.cacheKey || '', sig });
+  const pending = { status: 'loading', formats: null, src: videoSrc, playGen: gen, cacheKey: msg.cacheKey || '', sig, promise: null };
+  qualityCache.set(key, pending);
 
-  (async () => {
+  pending.promise = (async () => {
     const data = await askFormats(tabId, msg);
     const formats = data && Array.isArray(data.formats) ? data.formats : [];
     const current = qualityCache.get(key);
-    if (!(current && current.status === 'loading' && current.sig === sig && (current.playGen || 0) === gen)) return;
+    if (!(current && current.status === 'loading' && current.sig === sig && (current.playGen || 0) === gen)) return null;
     if (!formats.length) {
       qualityCache.delete(key);
-      return;
+      return null;
     }
     const title = (data && data.title) || msg.pageTitle || '';
     const transcript = postedTranscript(msg, data && data.transcript);
     const cookieHosts = data && Array.isArray(data.cookieHosts) ? data.cookieHosts : [];
     const menu = readyMenu(data);
-    qualityCache.set(key, { status: 'ready', formats, title, src: videoSrc, playGen: gen, cacheKey: msg.cacheKey || '', sig, transcript, cookieHosts, menu });
+    const ready = { status: 'ready', formats, title, src: videoSrc, playGen: gen, cacheKey: msg.cacheKey || '', sig, transcript, cookieHosts, menu };
+    qualityCache.set(key, ready);
     if (port) postQualities(port, msg, formats, title, transcript, cookieHosts, menu);
+    return ready;
   })().catch(() => {
     const current = qualityCache.get(key);
     if (current && current.status === 'loading' && current.sig === sig && (current.playGen || 0) === gen) {
       qualityCache.delete(key);
     }
+    return null;
   });
 }
 
@@ -802,7 +859,7 @@ async function handleGetQualities(tabId, port, msg) {
   const extractUrl = msg.postUrl || msg.pageUrl || '';
   const key = qualityKey(tabId, msg);
   const gen = msg.playGen || 0;
-  const sig = (msg.pageFormats || []).map((f) => (f && f.url) || '').sort().join('|');
+  const sig = formatRequestSig(msg);
   if (!extractUrl && !(Array.isArray(msg.pageFormats) && msg.pageFormats.length)) {
     postQualities(port, msg, [], '', postedTranscript(msg, null), []);
     return;
@@ -812,18 +869,15 @@ async function handleGetQualities(tabId, port, msg) {
     postQualities(port, msg, cached.formats, cached.title, postedTranscript(msg, cached.transcript), cached.cookieHosts, cached.menu);
     return;
   }
-  if (cached && cached.status === 'loading') {
-    const start = Date.now();
-    while (Date.now() - start < 2500) {
-      await new Promise((r) => setTimeout(r, 200));
-      const current = qualityCache.get(key);
-      if (!current || current.status === 'ready') {
-        if (current && current.status === 'ready' && current.formats && current.formats.length) {
-          postQualities(port, msg, current.formats, current.title, postedTranscript(msg, current.transcript), current.cookieHosts, current.menu);
-          return;
-        }
-        break;
-      }
+  if (cached && cached.status === 'loading' && cached.sig === sig && cached.promise) {
+    const ready = await cached.promise;
+    const current = qualityCache.get(key);
+    const hit = (current && current.status === 'ready' && current.sig === sig && current.formats && current.formats.length)
+      ? current
+      : (ready && ready.formats && ready.formats.length ? ready : null);
+    if (hit) {
+      postQualities(port, msg, hit.formats, hit.title, postedTranscript(msg, hit.transcript), hit.cookieHosts, hit.menu);
+      return;
     }
   }
   let data = null;
@@ -853,7 +907,7 @@ async function pageCookies(url) {
     const domain = new URL(url).hostname;
     const all = await Promise.race([
       chrome.cookies.getAll({ domain }),
-      new Promise((resolve) => setTimeout(() => resolve([]), 4000)),
+      new Promise((resolve) => setTimeout(() => resolve([]), 800)),
     ]);
     return (all || []).map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
   } catch { return ''; }
@@ -2590,8 +2644,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const pageUrl = (tab && tab.url) || info.pageUrl || '';
   let cookies = '';
   try {
-    const all = await chrome.cookies.getAll({ url });
-    cookies = all.map(c => `${c.name}=${c.value}`).join('; ');
+    const all = await Promise.race([
+      chrome.cookies.getAll({ url }),
+      new Promise((resolve) => setTimeout(() => resolve([]), 800)),
+    ]);
+    cookies = (all || []).map(c => `${c.name}=${c.value}`).join('; ');
   } catch {}
   const gated = await askGate({
     source: 'context',

@@ -21,7 +21,7 @@ namespace {
 const char* kReleaseUrl = "https://api.github.com/repos/X-Jay512/Zetta-Download-Manager/releases/latest";
 
 #ifndef ZETTA_VERSION
-#define ZETTA_VERSION "1.0.0"
+#define ZETTA_VERSION "0.7.2"
 #endif
 
 QVector<int> versionParts(QString text) {

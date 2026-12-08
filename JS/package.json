@@ -1,6 +1,6 @@
 {
   "name": "zetta-download-manager",
-  "version": "0.5.0",
+  "version": "0.7.2",
   "description": "High-speed download manager with video sniffing & browser integration",
   "main": "app/main.js",
   "scripts": {

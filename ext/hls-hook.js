@@ -257,11 +257,18 @@
   }
 
   const longId = (value) => (String(value || '').match(/\d{10,}/) || [])[0] || '';
+  const isXHost = () => /(^|\.)(x|twitter)\.com$/i.test(location.hostname || '');
+  const isFbHost = () => /(^|\.)facebook\.com$/i.test(location.hostname || '');
 
   const playerBox = (video) => {
+    if (isXHost() && video && video.closest) {
+      const box = video.closest('[data-testid="videoComponent"], [data-testid="videoPlayer"]');
+      if (box && (!box.querySelectorAll || box.querySelectorAll('video').length <= 1)) return box;
+    }
     let best = video;
     let node = video && video.parentElement;
-    for (let i = 0; i < 8 && node && node !== document.body; i++) {
+    for (let i = 0; i < 12 && node && node !== document.body; i++) {
+      if (node.matches && node.matches('article, [role="article"]')) break;
       if (node.querySelectorAll && node.querySelectorAll('video').length > 1) break;
       best = node;
       node = node.parentElement;
@@ -282,7 +289,7 @@
     const box = playerBox(video);
     if (box && box.querySelectorAll) {
       const nodes = box.querySelectorAll('img[src], source[src], video[poster], [style]');
-      for (let i = 0; i < nodes.length && i < 16; i++) {
+      for (let i = 0; i < nodes.length && i < 24; i++) {
         add(nodes[i].getAttribute('src') || '');
         add(nodes[i].getAttribute('poster') || '');
         add(nodes[i].getAttribute('style') || '');
@@ -302,20 +309,56 @@
   const rememberList = (video, url) => {
     if (!video || !url) return;
     const id = longId(url);
+    const tokens = playerTokens(video);
+    if (id && tokens.length && tokens.indexOf(id) === -1) return;
     const prev = String(video.getAttribute('data-zdm-lists') || '').split('\n').filter(Boolean);
     const prevId = longId(prev[prev.length - 1] || '');
     const next = prevId && id && prevId !== id ? [] : prev.slice();
     if (next.indexOf(url) === -1) next.push(url);
-    video.setAttribute('data-zdm-lists', next.slice(-8).join('\n'));
+    const joined = next.slice(-8).join('\n');
+    if (joined !== String(video.getAttribute('data-zdm-lists') || '')) {
+      video.setAttribute('data-zdm-lists', joined);
+    }
+  };
+
+  const pruneStaleLists = (video, tokens) => {
+    if (!video || !tokens || !tokens.length) return;
+    const raw = String(video.getAttribute('data-zdm-lists') || '');
+    if (!raw) return;
+    const kept = raw.split('\n').filter((item) => {
+      const itemId = longId(item);
+      return !itemId || tokens.indexOf(itemId) !== -1;
+    });
+    const next = kept.join('\n');
+    if (next !== raw) {
+      if (next) video.setAttribute('data-zdm-lists', next);
+      else video.removeAttribute('data-zdm-lists');
+    }
+  };
+
+  const syncPlaylistsForVideo = (video) => {
+    if (!video || video.tagName !== 'VIDEO') return;
+    const tokens = playerTokens(video);
+    pruneStaleLists(video, tokens);
+    for (const [url, id] of playlistSeen) {
+      if (id && tokens.indexOf(id) !== -1) rememberList(video, url);
+    }
   };
 
   const claimPlaylist = (url) => {
     if (!url) return;
     const id = longId(url);
     playlistSeen.set(url, id);
+    if (playlistSeen.size > 60) playlistSeen.delete(playlistSeen.keys().next().value);
     const videos = [...document.querySelectorAll('video')];
+    for (const video of videos) syncPlaylistsForVideo(video);
     const owners = id ? videos.filter((video) => playerTokens(video).indexOf(id) !== -1) : [];
-    const targets = owners.length ? owners : (playingVideos().length === 1 ? playingVideos() : (videos.length === 1 ? videos : []));
+    if (owners.length) {
+      for (const video of owners) rememberList(video, url);
+      return;
+    }
+    if (isXHost() && id) return;
+    const targets = playingVideos().length === 1 ? playingVideos() : (videos.length === 1 ? videos : []);
     for (const video of targets) rememberList(video, url);
   };
 
@@ -344,14 +387,11 @@
     } catch { /* the page can ignore the message */ }
   };
 
-  document.addEventListener('play', (event) => {
-    const video = event.target;
-    if (!video || video.tagName !== 'VIDEO') return;
-    const tokens = playerTokens(video);
-    for (const [url, id] of playlistSeen) {
-      if (id && tokens.indexOf(id) !== -1) rememberList(video, url);
-    }
-  }, true);
+  for (const evt of ['play', 'playing', 'loadeddata', 'canplay']) {
+    document.addEventListener(evt, (event) => {
+      syncPlaylistsForVideo(event.target);
+    }, true);
+  }
 
   const looksPlaylist = (url, type) => /\.(m3u8|mpd)(\?|#|$)/i.test(url || '') || /mpegurl|dash\+xml/i.test(type || '');
 
@@ -419,6 +459,83 @@
     if (!/(^|\.)facebook\.com$/i.test(location.hostname) || !text) return 0;
     postStoryBody('facebook', url, text);
     return 1;
+  };
+
+  const postedXMedia = new Set();
+
+  const postXMedia = (url, text) => {
+    if (!isXHost() || !text || text.length > 8000000) return;
+    if (text.indexOf('video_info') === -1) return;
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { return; }
+    const items = [];
+    const seenObjs = new WeakSet();
+    const walk = (node, depth) => {
+      if (!node || typeof node !== 'object' || depth > 28 || seenObjs.has(node)) return;
+      seenObjs.add(node);
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length && i < 200; i++) walk(node[i], depth + 1);
+        return;
+      }
+      const info = node.video_info;
+      if (info && typeof info === 'object' && Array.isArray(info.variants) && info.variants.length) {
+        const durSec = Number(info.duration_millis) > 0 ? Math.round(Number(info.duration_millis) / 1000) : 0;
+        const ids = [];
+        const addId = (val) => {
+          const id = longId(val);
+          if (id && ids.indexOf(id) === -1) ids.push(id);
+        };
+        addId(node.id_str);
+        addId(node.media_key);
+        addId(node.media_url_https);
+        addId(node.media_url);
+        const rows = [];
+        const seenUrls = new Set();
+        for (const v of info.variants) {
+          if (!v || !/mp4/i.test(v.content_type || '') || typeof v.url !== 'string' || !/^https?:/i.test(v.url)) continue;
+          if (seenUrls.has(v.url)) continue;
+          seenUrls.add(v.url);
+          addId(v.url);
+          const dims = v.url.match(/\/(\d{2,4})x(\d{2,4})\//);
+          const w = dims ? Number(dims[1]) : 0;
+          const h = dims ? Number(dims[2]) : 0;
+          const height = (w && h) ? Math.min(w, h) : 0;
+          const kbps = Number(v.bitrate) > 0 ? Math.round(Number(v.bitrate) / 1000) : 0;
+          rows.push({
+            url: v.url,
+            ext: 'mp4',
+            hasVideo: true,
+            hasAudio: true,
+            quality: height ? `${height}p` : (kbps ? `${kbps} kbps` : 'Video'),
+            resolution: (w && h) ? `${w}x${h}` : '',
+            bitrate: kbps,
+            duration: durSec,
+            samePost: true,
+          });
+        }
+        if (rows.length && ids.length) {
+          rows.sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+          const stamp = ids[0] + '|' + rows.map((r) => r.url).join('\n');
+          if (!postedXMedia.has(stamp)) {
+            postedXMedia.add(stamp);
+            while (postedXMedia.size > 120) postedXMedia.delete(postedXMedia.values().next().value);
+            items.push({ ids, formats: rows, duration: durSec });
+          }
+        }
+      }
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length && i < 60; i++) {
+        const k = keys[i];
+        if (k === 'variants') continue;
+        const val = node[k];
+        if (val && typeof val === 'object') walk(val, depth + 1);
+      }
+    };
+    walk(parsed, 0);
+    if (!items.length) return;
+    try {
+      window.postMessage({ source: 'zdm-x-media', url: String(url || ''), items }, '*');
+    } catch { /* the page can ignore the message */ }
   };
 
   function storyTokenIds(token) {
@@ -539,6 +656,95 @@
     step(0);
   });
 
+  const probeFbReactVideo = (video) => {
+    if (!isFbHost() || !video) return;
+    const seen = new Set();
+    let videoId = '';
+    let permalink = '';
+    const extra = {};
+    const takeUrl = (val, keyHint) => {
+      if (typeof val !== 'string' || !val) return;
+      const clean = val.replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/g, '&');
+      if (!permalink && /facebook\.com\/(?:reel\/\d+|[^/?#]+\/(?:videos|posts)\/|watch\/\?v=|groups\/[^/?#]+\/(?:posts|permalink)\/|share\/|permalink\.php)/i.test(clean)) {
+        permalink = clean;
+      }
+      if (/^https?:\/\/[^"'\s]+(?:fbcdn\.net|cdninstagram\.com)/i.test(clean) && !/\.(jpe?g|png|webp|gif)(\?|#|$)/i.test(clean)) {
+        if (/hd_url|quality_hd|hd_src/i.test(keyHint)) extra.browser_native_hd_url = extra.browser_native_hd_url || clean;
+        else if (/sd_url|playable_url|sd_src/i.test(keyHint)) extra.browser_native_sd_url = extra.browser_native_sd_url || clean;
+      }
+      if (keyHint === 'dash_manifest' || keyHint === 'video_dash_manifest' || keyHint === 'dashManifest') {
+        if (/<MPD[\s>]/i.test(clean)) extra.dash_manifest = extra.dash_manifest || clean;
+      }
+    };
+    const inspectObj = (obj, depth) => {
+      if (obj == null || depth > 4) return;
+      if (typeof obj === 'string') {
+        takeUrl(obj, '');
+        return;
+      }
+      if (typeof obj !== 'object' || seen.has(obj)) return;
+      seen.add(obj);
+      if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length && i < 10; i++) inspectObj(obj[i], depth + 1);
+        return;
+      }
+      const keys = Object.keys(obj);
+      for (let i = 0; i < keys.length && i < 30; i++) {
+        const k = keys[i];
+        if (k === 'child' || k === 'sibling' || k === 'return' || k === 'alternate' || k === 'stateNode' || k === '_owner' || k === 'children') continue;
+        const v = obj[k];
+        if ((k === 'videoID' || k === 'video_id' || k === 'videoId') && (typeof v === 'string' || typeof v === 'number')) {
+          const s = String(v).trim();
+          if (/^\d{6,}$/.test(s) && !videoId) videoId = s;
+        } else if ((k === 'permalink_url' || k === 'url' || k === 'shareable_from_url') && typeof v === 'string') {
+          takeUrl(v, k);
+        } else if (/^(?:browser_native_(?:hd|sd)_url|playable_url(?:_quality_hd)?|(?:hd|sd)_src|dash_manifest|video_dash_manifest|dashManifest)$/i.test(k)) {
+          takeUrl(v, k);
+        } else if (v && typeof v === 'object') {
+          inspectObj(v, depth + 1);
+        }
+      }
+    };
+    const scanNode = (el) => {
+      if (!el) return;
+      const keys = Object.keys(el);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k.indexOf('__reactProps') === 0) inspectObj(el[k], 0);
+        else if (k.indexOf('__reactFiber') === 0) {
+          let fib = el[k];
+          for (let up = 0; fib && up < 10; up++, fib = fib.return) {
+            if (fib.memoizedProps) inspectObj(fib.memoizedProps, 0);
+            if (videoId && (extra.dash_manifest || extra.browser_native_hd_url || extra.browser_native_sd_url) && permalink) break;
+          }
+        }
+      }
+    };
+    let node = video;
+    for (let up = 0; node && up < 6 && node !== document.body; up++, node = node.parentElement) {
+      if (up && node.querySelectorAll && node.querySelectorAll('video').length > 1) break;
+      scanNode(node);
+      if (videoId && (extra.dash_manifest || extra.browser_native_hd_url || extra.browser_native_sd_url)) break;
+    }
+    if (videoId && !video.getAttribute('data-zdm-fb-id')) video.setAttribute('data-zdm-fb-id', videoId);
+    if (permalink && !video.getAttribute('data-zdm-fb-url')) video.setAttribute('data-zdm-fb-url', permalink);
+    if ((videoId || permalink) && (extra.dash_manifest || extra.browser_native_hd_url || extra.browser_native_sd_url)) {
+      postFbStories(permalink || location.href, JSON.stringify({
+        id: videoId || '',
+        video_id: videoId || '',
+        permalink_url: permalink || '',
+        ...extra,
+      }));
+    }
+  };
+
+  document.addEventListener('zdm-fb-probe', (event) => {
+    try { probeFbReactVideo(event.target); } catch { /* leave page untouched */ }
+  }, true);
+  document.addEventListener('play', (event) => {
+    try { probeFbReactVideo(event.target); } catch {}
+  }, true);
+
   const takeBody = (url, type, text) => {
     if (!text) return;
     if (looksPlaylist(url, type) || /#EXTM3U/i.test(text)) post(url, text);
@@ -547,6 +753,7 @@
       postPlayer(url, text);
       postIgItems(url, text);
       postFbStories(url, text);
+      postXMedia(url, text);
     }
   };
 
@@ -602,6 +809,12 @@
           if (!this.response) return;
           try { text = JSON.stringify(this.response); } catch { return; }
         } else if (responseType === 'arraybuffer') {
+          if (_isMseSite() && _looksCdnMedia(url, type) && this.response instanceof ArrayBuffer) {
+            try {
+              _bufSrcMap.set(this.response, { url, kind: _kindFor(url, this.response, type) });
+              _rememberCdn(url, type, length || this.response.byteLength, _sig(this.response));
+            } catch {}
+          }
           if (!(this.response && (looksPlaylist(url, type) || looksDocument(type)))) return;
           text = new TextDecoder().decode(this.response);
         } else if (responseType && responseType !== 'text') {
@@ -610,7 +823,7 @@
           text = this.responseText;
         } else return;
         if (!text || text.length > 8000000) return;
-        if (!looksPlaylist(url, type) && !looksDocument(type) && text.indexOf('video_dash_manifest') === -1 && text.indexOf('video_versions') === -1 && text.indexOf('cdninstagram.com') === -1 && text.indexOf('<MPD') === -1 && text.indexOf('#EXTM3U') === -1 && text.indexOf('bitrateInfo') === -1 && text.indexOf('playAddr') === -1 && text.indexOf('browser_native_hd_url') === -1 && text.indexOf('playable_url') === -1 && text.indexOf('progressive_url') === -1 && text.indexOf('dash_manifest') === -1 && text.indexOf('Uzpf') === -1) return;
+        if (!looksPlaylist(url, type) && !looksDocument(type) && text.indexOf('video_info') === -1 && text.indexOf('video_dash_manifest') === -1 && text.indexOf('video_versions') === -1 && text.indexOf('cdninstagram.com') === -1 && text.indexOf('<MPD') === -1 && text.indexOf('#EXTM3U') === -1 && text.indexOf('bitrateInfo') === -1 && text.indexOf('playAddr') === -1 && text.indexOf('browser_native_hd_url') === -1 && text.indexOf('playable_url') === -1 && text.indexOf('progressive_url') === -1 && text.indexOf('dash_manifest') === -1 && text.indexOf('Uzpf') === -1) return;
         takeBody(url, type, text);
       } catch { /* ignore a playlist we could not read */ }
     });
