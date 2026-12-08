@@ -26,9 +26,6 @@ The idea is simple: **one program that downloads everything** — files, videos,
 
 Zetta is still **under active development** and there is a lot more to develop, but here's what it already done.
 
-> [!NOTE]
-> This is **not open source**. What you see here is only a portion of the source code, not the full codebase.
-
 ---
 
 ##  What You Get Right Now
@@ -110,3 +107,6 @@ Download an **entire playlist** in one go with full control over:
 ---
 
 This project is under development. Stay tuned.
+
+> [!NOTE]
+> This is **not open source**. What you see here is only a portion of the source code, not the full codebase.
