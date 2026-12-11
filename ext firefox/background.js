@@ -654,18 +654,18 @@ chrome.runtime.onConnect.addListener((port) => {
       }
 
       case 'playlist-body':
-        rememberCaptured([{ url: msg.url, text: msg.text }]);
+        rememberCaptured(tabId, [{ url: msg.url, text: msg.text }]);
         break;
       case 'video-found':
         preloadQualities(tabId, msg, port);
         break;
       case 'video-playing':
         if (msg.resetCache) qualityCache.delete(qualityKey(tabId, msg));
-        preloadQualities(tabId, msg);
+        preloadQualities(tabId, msg, port);
         break;
       case 'video-src-changed':
         if (msg.resetCache) qualityCache.delete(qualityKey(tabId, msg));
-        preloadQualities(tabId, msg);
+        preloadQualities(tabId, msg, port);
         break;
       case 'get-qualities':
         await handleGetQualities(tabId, port, msg);
@@ -677,11 +677,13 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-function storedPlaylists() {
+function storedPlaylists(tabId) {
+  const bucket = playlistBucket(tabId, false);
   const playlists = [];
+  if (!bucket) return playlists;
   let budget = 5200000;
-  for (const [url, text] of capturedPlaylists) {
-    if (!url || !text || playlists.length >= 30) break;
+  for (const [url, text] of bucket) {
+    if (!url || !text || playlists.length >= 8) break;
     const body = String(text).slice(0, 1500000);
     const cost = body.length + String(url).length + 64;
     if (cost > budget) continue;
@@ -699,9 +701,9 @@ function hasDirectFormatsOnly(msg) {
   return fmts.every((f) => f && f.url && !isPlaylistUrl(f.url));
 }
 
-function storedPlaylistsFor(msg) {
+function storedPlaylistsFor(tabId, msg) {
   if (hasDirectFormatsOnly(msg)) return [];
-  const all = storedPlaylists();
+  const all = storedPlaylists(tabId);
   const listed = Array.isArray(msg && msg.listed) ? msg.listed : [];
   const fmts = Array.isArray(msg && msg.pageFormats) ? msg.pageFormats : [];
   const targets = new Set();
@@ -715,16 +717,13 @@ function storedPlaylistsFor(msg) {
   listed.forEach(addRef);
   fmts.forEach((f) => f && f.url && addRef(f.url));
   if (msg && msg.src && !String(msg.src).startsWith('blob:')) addRef(msg.src);
-  if (targets.size || ids.size) {
-    const filtered = all.filter((item) => {
-      if (!item || !item.url) return false;
-      if (targets.has(normalizeUrl(item.url))) return true;
-      const m = String(item.url).match(/\d{10,}/g);
-      return !!(m && m.some((id) => ids.has(id)));
-    });
-    if (filtered.length || listed.length) return filtered;
-  }
-  return all;
+  if (!targets.size && !ids.size) return [];
+  return all.filter((item) => {
+    if (!item || !item.url) return false;
+    if (targets.has(normalizeUrl(item.url))) return true;
+    const m = String(item.url).match(/\d{10,}/g);
+    return !!(m && m.some((id) => ids.has(id)));
+  });
 }
 
 function skipCookiesForRequest(extractUrl, msg) {
@@ -753,8 +752,9 @@ async function askFormats(tabId, msg) {
       pageFormats: msg.pageFormats || [],
       sniffed,
       cookies: skipCookiesForRequest(extractUrl, msg) ? '' : await pageCookies(extractUrl),
-      playlists: storedPlaylistsFor(msg),
+      playlists: storedPlaylistsFor(tabId, msg),
       listed: Array.isArray(msg.listed) ? msg.listed : [],
+      pageScripts: Array.isArray(msg.pageScripts) ? msg.pageScripts : [],
       pageTranscript: msg.pageTranscript || null,
       qualityMode: quality.qualityMode,
       fpsDisplay: quality.fpsDisplay,
@@ -768,8 +768,9 @@ async function askFormats(tabId, msg) {
 function formatRequestSig(msg) {
   const fmtSig = (msg.pageFormats || []).map((f) => (f && f.url) || '').sort().join('|');
   const listedSig = (msg.listed || []).map((u) => String(u || '')).sort().join('|');
+  const scriptsCount = Array.isArray(msg.pageScripts) ? msg.pageScripts.length : 0;
   const itemUrl = msg.postUrl || '';
-  return `${fmtSig}##${listedSig}##${itemUrl}`;
+  return `${fmtSig}##${listedSig}##s${scriptsCount}##${itemUrl}`;
 }
 
 function preloadQualities(tabId, msg, port) {
@@ -778,7 +779,8 @@ function preloadQualities(tabId, msg, port) {
   const extractUrl = msg.postUrl || msg.pageUrl || '';
   const gen = msg.playGen || 0;
   const hasPageFormats = Array.isArray(msg.pageFormats) && msg.pageFormats.length;
-  if (!extractUrl && !hasPageFormats) return;
+  const hasPageScripts = Array.isArray(msg.pageScripts) && msg.pageScripts.length;
+  if (!extractUrl && !hasPageFormats && !hasPageScripts) return;
 
   const sig = formatRequestSig(msg);
   const existing = qualityCache.get(key);
@@ -860,7 +862,7 @@ async function handleGetQualities(tabId, port, msg) {
   const key = qualityKey(tabId, msg);
   const gen = msg.playGen || 0;
   const sig = formatRequestSig(msg);
-  if (!extractUrl && !(Array.isArray(msg.pageFormats) && msg.pageFormats.length)) {
+  if (!extractUrl && !(Array.isArray(msg.pageFormats) && msg.pageFormats.length) && !(Array.isArray(msg.pageScripts) && msg.pageScripts.length)) {
     postQualities(port, msg, [], '', postedTranscript(msg, null), []);
     return;
   }
@@ -923,14 +925,27 @@ function isSegmentUrl(url) {
 
 const capturedPlaylists = new Map();
 
-function rememberCaptured(list) {
+function playlistBucket(tabId, create) {
+  const id = Number(tabId);
+  if (!Number.isFinite(id) || id < 0) return null;
+  let bucket = capturedPlaylists.get(id);
+  if (!bucket && create) {
+    bucket = new Map();
+    capturedPlaylists.set(id, bucket);
+  }
+  return bucket || null;
+}
+
+function rememberCaptured(tabId, list) {
+  const bucket = playlistBucket(tabId, true);
+  if (!bucket) return;
   for (const item of list || []) {
     if (!item || !item.url || !item.text || item.text.length > 1500000) continue;
     if (!/#EXTM3U/i.test(item.text) && !/<MPD[\s>]/i.test(item.text)) continue;
     const key = normalizeUrl(item.url);
-    capturedPlaylists.delete(key);
-    capturedPlaylists.set(key, item.text);
-    while (capturedPlaylists.size > 30) capturedPlaylists.delete(capturedPlaylists.keys().next().value);
+    bucket.delete(key);
+    bucket.set(key, item.text);
+    while (bucket.size > 8) bucket.delete(bucket.keys().next().value);
   }
 }
 
@@ -1023,13 +1038,15 @@ async function saveTikTokFromPage(tabId, fileName, pageUrl, mediaUrl, recordId) 
   return saved.ok;
 }
 
-async function askDownloadPlan(msg, pageUrl) {
+async function askDownloadPlan(msg, pageUrl, tabId) {
   try {
     const res = await fetch(NATIVE_URL + '/download/plan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         url: msg.url || '',
+        ext: msg.ext || '',
+        isHls: !!(msg.isHls || isPlaylistUrl(msg.url) || msg.ext === 'm3u8' || cachedPlaylist(msg.url, tabId)),
         pageUrl: pageUrl || '',
         audioOnly: !!msg.audioOnly && !msg.transcript,
         id: msg.id || '',
@@ -1127,8 +1144,8 @@ async function runDownloadSteps(tabId, msg, frameId, payload, plan) {
     return;
   }
   const browser = steps.some((step) => step && (step.action === 'set-headers' || (step.action === 'fetch-stream' && step.browser)));
-  if (isPlaylistUrl(payload.url) || browser) {
-    await attachMediaCookies(payload);
+  if (isPlaylistUrl(payload.url) || payload.isHls || browser) {
+    await attachMediaCookies(payload, tabId);
     const started = await sendToNative({ ...payload, browserPull: browser, confirm: true });
     if (!started || !started.id || started.go === false) return;
     broadcastToTab(tabId, { type: 'download-started', zdmId: msg.zdmId });
@@ -1181,6 +1198,7 @@ async function handleDownload(tabId, msg, frameId) {
     cookieHosts: Array.isArray(msg.cookieHosts) ? msg.cookieHosts : [],
     formatId: msg.formatId || '',
     audioFormatId: msg.audioFormatId || '',
+    isHls: !!(isPlaylistUrl(msg.url) || msg.ext === 'm3u8' || cachedPlaylist(msg.url, tabId)),
     isPageGrab: false,
   };
 
@@ -1188,7 +1206,7 @@ async function handleDownload(tabId, msg, frameId) {
 
   await attachRequestCookies(payload, pageUrl);
 
-  const plan = await askDownloadPlan(msg, pageUrl);
+  const plan = await askDownloadPlan(msg, pageUrl, tabId);
   if (plan) {
     await runDownloadSteps(tabId, msg, frameId, payload, plan);
     return;
@@ -1198,11 +1216,22 @@ async function handleDownload(tabId, msg, frameId) {
   broadcastToTab(tabId, { type: 'download-started', zdmId: msg.zdmId });
 }
 
-function cachedPlaylist(url) {
+function cachedPlaylist(url, tabId) {
   const norm = normalizeUrl(url);
-  if (capturedPlaylists.has(norm)) return capturedPlaylists.get(norm);
-  for (const [key, text] of capturedPlaylists) {
-    if (key.split('?')[0] === norm.split('?')[0]) return text;
+  const look = (bucket) => {
+    if (!bucket) return '';
+    if (bucket.has(norm)) return bucket.get(norm);
+    const bare = norm.split('?')[0];
+    for (const [key, text] of bucket) {
+      if (key.split('?')[0] === bare) return text;
+    }
+    return '';
+  };
+  const own = look(playlistBucket(tabId, false));
+  if (own || tabId != null) return own;
+  for (const bucket of capturedPlaylists.values()) {
+    const found = look(bucket);
+    if (found) return found;
   }
   return '';
 }
@@ -1536,7 +1565,7 @@ async function pullSessionHlsInner(tabId, frameId, id, payload, connections, idl
   await captureHlsCookies(id, [mediaUrl, pageUrl]);
   await installHlsHeaderRules(id, mediaUrl, pageUrl);
   const fetchText = async (url) => {
-    const saved = cachedPlaylist(url);
+    const saved = cachedPlaylist(url, tabId);
     if (saved && /#EXTM3U/i.test(saved)) return saved;
     const res = await bytesFromExtension(url, pageUrl, null, '', waitMs);
     if (!res || !res.buffer || (res.status || 0) >= 400) {
@@ -1664,11 +1693,11 @@ async function pullSessionHlsInner(tabId, frameId, id, payload, connections, idl
   }
 }
 
-async function attachMediaCookies(payload) {
+async function attachMediaCookies(payload, tabId) {
   const urls = [payload.referrer, payload.sourcePage, payload.url];
   const hosts = new Set(Array.isArray(payload.cookieHosts) ? payload.cookieHosts.filter(Boolean) : []);
   if (!hosts.size) {
-    const text = cachedPlaylist(payload.url);
+    const text = cachedPlaylist(payload.url, tabId);
     const found = String(text || '').match(/https?:\/\/[^ \s"'<>]+/gi) || [];
     for (const item of found.slice(0, 40)) urls.push(item);
   }
@@ -2590,6 +2619,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     pullsByTab.delete(tabId);
   }
   tabMedia.delete(tabId);
+  capturedPlaylists.delete(tabId);
   tabPorts.delete(tabId);
   refreshedForBuild.delete(tabId);
   for (const key of qualityCache.keys()) {
@@ -2600,6 +2630,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
     tabMedia.delete(tabId);
+    capturedPlaylists.delete(tabId);
     for (const key of qualityCache.keys()) {
       if (key.startsWith(`${tabId}:`)) qualityCache.delete(key);
     }

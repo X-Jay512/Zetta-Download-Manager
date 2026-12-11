@@ -6,7 +6,7 @@
 
 .zdm-overlay {
   position: fixed;
-  z-index: 10;
+  z-index: 2147483640;
   pointer-events: none;
   transition: opacity 0.2s ease;
   opacity: 0;

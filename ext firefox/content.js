@@ -1,8 +1,23 @@
 (function() {
-  if (window.__zdm_init__) return;
-  window.__zdm_init__ = true;
+  const boot = (window.__zdm_boot__ || 0) + 1;
+  window.__zdm_boot__ = boot;
+  if (typeof window.__zdm_stop__ === 'function') {
+    try { window.__zdm_stop__(); } catch { /* the previous copy is already gone */ }
+  }
+  document.querySelectorAll('.zdm-overlay, .zdm-root').forEach((el) => el.remove());
+  let stopped = false;
+  function own() {
+    return !stopped && window.__zdm_boot__ === boot;
+  }
+  function halt() {
+    if (stopped) return;
+    stopped = true;
+    document.querySelectorAll('.zdm-overlay').forEach((el) => el.remove());
+  }
+  window.__zdm_stop__ = halt;
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!own()) return;
     if (msg && msg.type === 'set-button-style') {
       applyButtonStyle(msg.style);
       return;
@@ -27,9 +42,21 @@
 
   function getButtonIcons(style) {
     const s = style === 'circle' ? 'circle' : 'square';
+    let frameUrl = '';
+    let arrowUrl = '';
+    try {
+      if (!own() || !chrome.runtime || !chrome.runtime.id) {
+        halt();
+      } else {
+        frameUrl = chrome.runtime.getURL('icons/icon-' + s + '-frame.png');
+        arrowUrl = chrome.runtime.getURL('icons/icon-' + s + '-arrow.png');
+      }
+    } catch {
+      halt();
+    }
     return {
-      frameUrl: chrome.runtime.getURL('icons/icon-' + s + '-frame.png'),
-      arrowUrl: chrome.runtime.getURL('icons/icon-' + s + '-arrow.png'),
+      frameUrl,
+      arrowUrl,
       styleClass: 'is-' + s,
     };
   }
@@ -130,11 +157,13 @@
   let pageScriptHit = null;
   let pageScriptFlight = '';
   let pageScriptMiss = '';
+  let playerSourceFormats = [];
   const thumbPlaylists = new Set();
   const isThumbList = (url) => thumbPlaylists.has(String(url || ''))
     || /\/(?:thumbnails?|thumbs?|storyboards?|sprites?)\/|\/(?:thumbnails?|storyboard)[^/]*\.m3u8/i.test(String(url || ''));
   const imageOnlyList = (text) => {
     if (!/#EXTM3U/i.test(text || '')) return false;
+    if (/#EXT-X-(?:STREAM-INF|MEDIA|KEY|MAP)\b/i.test(text)) return false;
     const rows = String(text).split(/\r?\n/).map((line) => line.trim()).filter((line) => line && line[0] !== '#');
     return rows.length > 0 && rows.every((line) => /\.(jpe?g|png|webp|gif|avif)(\?|#|$)/i.test(line));
   };
@@ -514,6 +543,47 @@
       takeXMedia(data.items);
       return;
     }
+    if (data.source === 'zdm-player-sources' && Array.isArray(data.formats) && data.formats.length) {
+      playerSourceFormats = mergePlayerFormats(playerSourceFormats, data.formats);
+      for (const entry of tracked.values()) {
+        if (!entry || !entry.video || entry.pinned) continue;
+        const fmts = pageFormatsFor(entry.video);
+        if (!fmts.length) continue;
+        const sig = fmts.map((f) => (f && f.url) || '').join('|');
+        const upgraded = sig !== (entry._playerSourceSig || '');
+        if (upgraded) {
+          entry._playerSourceSig = sig;
+          try { qualityMem.delete(mediaKey(entry.video)); } catch { /* ignore map timing */ }
+        }
+        if (entry.framed && entry._awaitingSlotMenu) {
+          entry._awaitingSlotMenu = false;
+          tellParent(entry, 'formats', { formats: fmts, title: entry.pageTitle || '', transcript: findTranscript(entry.video) || null, menu: appMenuFor(entry.video) });
+        } else if (entry.menu && entry.menu.classList.contains('zdm-menu-open')) {
+          buildQualityMenu(entry, fmts, entry.pageTitle || '', null);
+        }
+        if (upgraded && !entry.visible && (!entry.video.paused || dedicatedPlayer(entry.video))) {
+          onVideoPlay(entry);
+        }
+        if (upgraded && entry.id === activeId && entry.visible) {
+          send({
+            type: 'video-src-changed',
+            resetCache: true,
+            playGen: entry.playGen || playGen,
+            zdmId: entry.id,
+            cacheKey: mediaKey(entry.video),
+            src: mediaSrc(entry.video) || entry.video.currentSrc || entry.video.src || '',
+            pageUrl: pageUrlFor(entry.video),
+            postUrl: postUrlFor(entry.video),
+            duration: videoDurationSec(entry.video),
+            pageTitle: entry.pageTitle || docTitle(),
+            pageFormats: fmts,
+            pageTranscript: findTranscript(entry.video),
+            ...playlistExtra(entry.video),
+          });
+        }
+      }
+      return;
+    }
     if (data.source === 'zdm-player') { rememberTikTokPayload(data.text); return; }
     if (data.source !== 'zdm-hls') return;
     if (!data.url || !data.text) return;
@@ -527,6 +597,27 @@
     playlistBodies.set(playlistUrl, String(data.text).slice(0, 1500000));
     while (playlistBodies.size > 30) playlistBodies.delete(playlistBodies.keys().next().value);
     send({ type: 'playlist-body', url: playlistUrl, text: playlistBodies.get(playlistUrl) });
+    for (const entry of tracked.values()) {
+      if (!entry || !entry.video || entry.pinned) continue;
+      if (!entry._emptyFormats && !(entry.menu && entry.menu.classList.contains('zdm-menu-open'))) continue;
+      entry._emptyFormats = false;
+      try { qualityMem.delete(mediaKey(entry.video)); } catch { /* ignore map timing */ }
+      send({
+        type: 'video-src-changed',
+        resetCache: true,
+        playGen: entry.playGen || playGen,
+        zdmId: entry.id,
+        cacheKey: mediaKey(entry.video),
+        src: mediaSrc(entry.video) || entry.video.currentSrc || entry.video.src || '',
+        pageUrl: pageUrlFor(entry.video),
+        postUrl: postUrlFor(entry.video),
+        duration: videoDurationSec(entry.video),
+        pageTitle: entry.pageTitle || docTitle(),
+        pageFormats: pageFormatsFor(entry.video),
+        pageTranscript: findTranscript(entry.video),
+        ...playlistExtra(entry.video),
+      });
+    }
   });
 
   function applyQuality(quality) {
@@ -655,6 +746,10 @@
 
   function isYouTube() {
     return /(^|\.)(youtube\.com|youtu\.be)$/i.test(location.hostname);
+  }
+
+  function isSocialFeed() {
+    return isX() || isFacebook() || isThreads() || isInstagram() || isTikTok();
   }
 
   function isStoryPage() {
@@ -806,10 +901,32 @@
     askApp(video, 'tiktok');
   }
 
+  function collectInlinePlayerScripts() {
+    if (isSocialFeed() || isYouTube()) return [];
+    const scripts = [];
+    let total = 0;
+    try {
+      for (const s of document.scripts || []) {
+        const text = (s && s.textContent) || '';
+        if (!text || text.length > 524288) continue;
+        if (!/(?:video_sources|sources)\s*[:=]\s*\[/i.test(text)) continue;
+        if (total + text.length > 786432 || scripts.length >= 6) break;
+        scripts.push(text);
+        total += text.length;
+      }
+    } catch { /* ignore unreadable scripts */ }
+    return scripts;
+  }
+
   function playlistExtra(video) {
-    return {
-      listed: isX() && video ? (xMediaFormatsFor(video).length ? [] : listedUrls(video)) : [],
-    };
+    try {
+      return {
+        listed: isX() && video ? (xMediaFormatsFor(video).length ? [] : listedUrls(video)) : [],
+        pageScripts: collectInlinePlayerScripts(),
+      };
+    } catch {
+      return { listed: [], pageScripts: [] };
+    }
   }
 
   function payloadStamp(value) {
@@ -1768,6 +1885,39 @@
     return direct.some((f) => f.hasVideo !== false) && direct.some((f) => f.hasAudio === true);
   }
 
+  function mergePlayerFormats(existing, incoming) {
+    const merged = [];
+    const seen = new Set();
+    for (const list of [incoming || [], existing || []]) {
+      for (const item of list) {
+        if (!item || !item.url || seen.has(item.url)) continue;
+        seen.add(item.url);
+        merged.push(item);
+      }
+    }
+    merged.sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+    return merged;
+  }
+
+  function directPlayerFormats(video) {
+    const domSources = [];
+    if (video && video.querySelectorAll) {
+      for (const s of video.querySelectorAll('source[src]')) {
+        const raw = s.getAttribute('src') || '';
+        if (!raw || /^(blob:|data:)/i.test(raw)) continue;
+        let abs = '';
+        try { abs = new URL(raw.trim(), location.href).href; } catch { continue; }
+        const lbl = (s.getAttribute('label') || s.getAttribute('title') || s.getAttribute('data-quality') || '').trim();
+        const res = (s.getAttribute('size') || s.getAttribute('res') || '').trim();
+        const h = (lbl.match(/(\d{3,4})\s*p/i) && Number(RegExp.$1)) || (/^\d{3,4}$/.test(res) ? Number(res) : 0);
+        const type = s.getAttribute('type') || '';
+        const ext = /webm/i.test(type) || /\.webm(\?|#|$)/i.test(abs) ? 'webm' : 'mp4';
+        domSources.push({ url: abs, ext, quality: lbl || (h ? `${h}p` : 'Video'), height: h, hasVideo: true, hasAudio: true, direct: true, samePost: true });
+      }
+    }
+    return mergePlayerFormats(domSources, playerSourceFormats);
+  }
+
   function pageFormatsFor(video) {
     const own = ownAudioFormat(video);
     if (own) return [own];
@@ -1816,7 +1966,8 @@
       return owned;
     }
     if (isX()) return xPageFormats(video);
-    return pageScriptFormats();
+    const scripted = pageScriptFormats();
+    return scripted.length ? scripted : directPlayerFormats(video);
   }
 
   function tiktokItem(video) {
@@ -2493,8 +2644,13 @@
   }
 
   function connect() {
+    if (!own()) return false;
     if (port) return true;
     try {
+      if (!chrome.runtime || !chrome.runtime.id) {
+        halt();
+        return false;
+      }
       const next = chrome.runtime.connect({ name: window.self === window.top ? 'top' : 'sub' });
       next.onMessage.addListener(onBackgroundMessage);
       next.onDisconnect.addListener(() => {
@@ -2509,6 +2665,7 @@
       return true;
     } catch {
       port = null;
+      halt();
       return false;
     }
   }
@@ -2534,6 +2691,7 @@
         const entry = tracked.get(msg && msg.zdmId);
         if (failed || !res || res.type !== 'qualities') {
           if (!entry) return;
+          entry._awaitingSlotMenu = false;
           if (entry.framed) {
             tellParent(entry, 'formats', { formats: [], title: entry.pageTitle || '', transcript: null, menu: null });
             return;
@@ -2721,8 +2879,13 @@
             if (hasDirectPlayable(local)) formats = local;
           }
         }
+        entry._emptyFormats = !(formats && formats.length);
         if (entry.framed) {
-          tellParent(entry, 'formats', { formats: formats || [], title: msg.title || '', transcript: entry.transcript || null, menu: usableMenu(msg.menu) });
+          const wantReply = !!(entry._awaitingSlotMenu || (formats && formats.length));
+          entry._awaitingSlotMenu = false;
+          if (wantReply) {
+            tellParent(entry, 'formats', { formats: formats || [], title: msg.title || '', transcript: entry.transcript || null, menu: usableMenu(msg.menu) });
+          }
           return;
         }
         buildQualityMenu(entry, formats, msg.title, usableMenu(msg.menu));
@@ -2912,8 +3075,10 @@
       if (framed) {
         entry.framed = true;
         if (directReady) {
+          entry._awaitingSlotMenu = false;
           tellParent(entry, 'formats', { formats: clickFormats, title: entry.pageTitle || '', transcript: findTranscript(video) || null, menu: appMenuFor(video) });
         } else {
+          entry._awaitingSlotMenu = true;
           tellParent(entry, 'wait');
         }
       } else if (directReady) {
@@ -3645,6 +3810,30 @@
       if (other.visible || other.id < entry.id) {
         return true;
       }
+    }
+    return false;
+  }
+
+  function boxShare(a, b) {
+    const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+    const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+    if (w < 8 || h < 8) return 0;
+    const smaller = Math.min(Math.max(a.width, 0) * Math.max(a.height, 0), Math.max(b.width, 0) * Math.max(b.height, 0));
+    return smaller > 0 ? (w * h) / smaller : 0;
+  }
+
+  function stackedOnVideo(entry) {
+    if (!entry || !entry.video || !document.contains(entry.video)) return false;
+    let box;
+    try { box = playerBox(entry.video).getBoundingClientRect(); } catch { return false; }
+    if (box.width < MIN_VIDEO_SIZE || box.height < MIN_VIDEO_SIZE) return false;
+    for (const other of tracked.values()) {
+      if (other === entry || other.pinned || !other.video || !document.contains(other.video)) continue;
+      if (other.id > entry.id) continue;
+      let otherBox;
+      try { otherBox = playerBox(other.video).getBoundingClientRect(); } catch { continue; }
+      if (otherBox.width < MIN_VIDEO_SIZE || otherBox.height < MIN_VIDEO_SIZE) continue;
+      if (boxShare(box, otherBox) >= 0.6) return true;
     }
     return false;
   }
@@ -4403,13 +4592,14 @@
     if (!video || !video.getBoundingClientRect) return false;
     const rect = video.getBoundingClientRect();
     if (rect.width < 160 || rect.height < 90) return false;
+    if (isFramed() && (video.currentSrc || video.src || listedUrls(video).length || directPlayerFormats(video).length || collectInlinePlayerScripts().length)) return true;
     const viewW = window.innerWidth || 1;
     const viewH = window.innerHeight || 1;
     if (rect.width * rect.height >= viewW * viewH * 0.35) return true;
     let node = video;
     for (let i = 0; i < 12 && node && node !== document.body; i++) {
       try {
-        if (node.matches && node.matches('.jwplayer, #vplayer, .video-js, .plyr, .plyr__video-wrapper')) return true;
+        if (node.matches && node.matches('.jwplayer, #vplayer, .video-js, .plyr, .plyr__video-wrapper, .html5-video-player, [data-player]')) return true;
       } catch { /* ignore a node that cannot match */ }
       node = node.parentElement;
     }
@@ -4442,16 +4632,44 @@
 
   function tellParent(entry, cmd, extra) {
     if (!isFramed()) return;
+    const payload = {
+      source: 'zdm-slot',
+      cmd,
+      id: entry.id,
+      pageUrl: location.href,
+      pageTitle: docTitle(),
+      userAgent: navigator.userAgent,
+    };
+    if (cmd !== 'hide' && entry && entry.video && !(extra && extra.childRect)) {
+      try {
+        const boxRect = playerBox(entry.video).getBoundingClientRect();
+        if (boxRect.width >= 80 && boxRect.height >= 80) {
+          payload.childRect = { left: boxRect.left, top: boxRect.top, width: boxRect.width, height: boxRect.height };
+        }
+      } catch { /* ignore unmounted video box */ }
+    }
+    if (cmd === 'show' && !entry._parentAckSince) entry._parentAckSince = Date.now();
     try {
-      window.parent.postMessage(Object.assign({
-        source: 'zdm-slot',
-        cmd,
-        id: entry.id,
-        pageUrl: location.href,
-        pageTitle: docTitle(),
-        userAgent: navigator.userAgent,
-      }, extra || {}), '*');
+      window.parent.postMessage(Object.assign(payload, extra || {}), '*');
     } catch { /* the parent page blocked the message */ }
+  }
+
+  function isTransparentOverlay(el) {
+    try {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') return true;
+      const op = Number(style.opacity);
+      if (Number.isFinite(op) && op < 0.05) return true;
+      const tag = el.tagName;
+      if ((tag === 'DIV' || tag === 'A' || tag === 'SPAN') &&
+          (!style.backgroundImage || style.backgroundImage === 'none') &&
+          (!style.backgroundColor || style.backgroundColor === 'rgba(0, 0, 0, 0)' || style.backgroundColor === 'transparent') &&
+          (!el.children || el.children.length === 0) &&
+          !String(el.textContent || '').trim()) {
+        return true;
+      }
+    } catch { /* ignore style probe failure */ }
+    return false;
   }
 
   // A feed video can stay on-screen under a chat or post dialog. The button
@@ -4484,6 +4702,7 @@
       if (!el || el === document.documentElement || el === document.body) continue;
       if (isExtensionUi(el)) continue;
       if (isSiteChrome(el)) continue;
+      if (isTransparentOverlay(el)) continue;
       if (el === video || el === box || box.contains(el) || el.contains(box) || el.contains(video) || video.contains(el)) {
         return false;
       }
@@ -4517,6 +4736,10 @@
   }
 
   function onVideoPlay(entry) {
+    if (!own()) {
+      halt();
+      return;
+    }
     if (!pageOn) {
       if (entry) hideEntry(entry);
       return;
@@ -4680,6 +4903,10 @@
   }
 
   function updatePosition(entry) {
+    if (!own()) {
+      halt();
+      return;
+    }
     if (!pageOn) {
       if (entry) hideEntry(entry);
       return;
@@ -4741,15 +4968,33 @@
       hideEntry(entry);
       return;
     }
+    if (!entry.pinned && stackedOnVideo(entry)) {
+      hideEntry(entry);
+      return;
+    }
 
     const box = playerBox(video).getBoundingClientRect();
+    let renderInsideTop = !entry.pinned && isX();
     if (isFramed()) {
       entry.framed = true;
-      entry.overlay.classList.remove('zdm-visible');
-      entry.overlay.style.visibility = 'hidden';
-      entry.visible = true;
       tellParent(entry, 'show');
-      return;
+      const ackFresh = entry._parentAckRendered === true && (Date.now() - (entry._parentAckAt || 0) < 3000);
+      const waitingInitialAck = entry._parentAckRendered == null && (Date.now() - (entry._parentAckSince || 0) < 300);
+      if (waitingInitialAck && !entry._parentAckTimer) {
+        entry._parentAckTimer = setTimeout(() => {
+          entry._parentAckTimer = 0;
+          if (!entry._parentAckRendered && entry.visible) updatePosition(entry);
+        }, 320);
+      }
+      if (ackFresh || waitingInitialAck) {
+        entry.overlay.classList.remove('zdm-visible');
+        entry.overlay.style.visibility = 'hidden';
+        entry.visible = true;
+        return;
+      }
+      entry.framed = false;
+      tellParent(entry, 'hide');
+      renderInsideTop = true;
     }
     entry.overlay.style.position = 'fixed';
     entry.overlay.style.visibility = '';
@@ -4766,7 +5011,7 @@
         : String(Math.max(10, zBase + 2));
     }
     const btnH = entry.btn.offsetHeight || 36;
-    const offset = buttonTopOffset(box.top, rect.top, btnH, !entry.pinned && isX());
+    const offset = buttonTopOffset(box.top, rect.top, btnH, renderInsideTop);
     entry.btn.style.top = offset + 'px';
     if (entry.menu) entry.menu.style.top = (offset + btnH + 6) + 'px';
     entry.overlay.classList.add('zdm-visible');
@@ -4841,6 +5086,10 @@
   }
 
   function scanForVideos() {
+    if (!own()) {
+      halt();
+      return;
+    }
     if (!pageOn) return;
     if (isFacebook() && !isStoryPage()) ingestFacebookScripts();
     if (bindPendingDirects()) {
@@ -4975,13 +5224,49 @@
   }
 
   const slots = new Map();
+  const slotRelays = new Map();
+  const sourceIds = new WeakMap();
+  let sourceSeq = 1;
+  let relaySeq = 1;
 
-  function frameFor(source) {
-    const frames = document.querySelectorAll('iframe');
-    for (const frame of frames) {
+  function sourceTag(win) {
+    if (!win) return 0;
+    let id = sourceIds.get(win);
+    if (!id) {
+      id = sourceSeq++;
+      sourceIds.set(win, id);
+    }
+    return id;
+  }
+
+  function frameFor(source, root = document) {
+    if (!root || !root.querySelectorAll) return null;
+    for (const frame of root.querySelectorAll('iframe')) {
       try { if (frame.contentWindow === source) return frame; } catch { /* ignore a closed frame */ }
     }
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        const hit = frameFor(source, el.shadowRoot);
+        if (hit) return hit;
+      }
+    }
     return null;
+  }
+
+  function translateChildRect(iframe, childRect) {
+    if (!iframe) return childRect || null;
+    const fr = iframe.getBoundingClientRect();
+    if (!childRect || !(childRect.width >= 80) || !(childRect.height >= 80)) {
+      return { left: fr.left, top: fr.top, width: fr.width, height: fr.height };
+    }
+    const left = Math.max(fr.left, fr.left + (Number(childRect.left) || 0));
+    const top = Math.max(fr.top, fr.top + (Number(childRect.top) || 0));
+    const right = Math.min(fr.right, fr.left + (Number(childRect.left) || 0) + Number(childRect.width));
+    const bottom = Math.min(fr.bottom, fr.top + (Number(childRect.top) || 0) + Number(childRect.height));
+    if (right - left >= 80 && bottom - top >= 80) {
+      return { left, top, width: right - left, height: bottom - top };
+    }
+    return { left: fr.left, top: fr.top, width: fr.width, height: fr.height };
   }
 
   function retireSlot(slot) {
@@ -5011,45 +5296,77 @@
 
   function frameInFront(frame) {
     const rect = frame.getBoundingClientRect();
-    const x = rect.left + Math.min(rect.width / 2, rect.width - 8);
-    const y = rect.top + Math.min(24, Math.max(8, rect.height / 2));
-    let stack = [];
-    try { stack = document.elementsFromPoint(x, y) || []; } catch { return true; }
-    for (const el of stack) {
-      if (!el || el === frame) return true;
-      if (el.closest && el.closest('.zdm-overlay, .zdm-root')) continue;
-      if (el.tagName === 'IFRAME') return el === frame;
+    const probes = [
+      [rect.left + Math.min(rect.width / 2, rect.width - 8), rect.top + Math.min(24, Math.max(8, rect.height / 2))],
+      [rect.left + rect.width / 2, rect.top + rect.height / 2],
+    ];
+    for (const [x, y] of probes) {
+      let stack = [];
+      try { stack = document.elementsFromPoint(x, y) || []; } catch { return true; }
+      let blocked = false;
+      for (const el of stack) {
+        if (!el || el === frame) break;
+        if (el.closest && el.closest('.zdm-overlay, .zdm-root')) continue;
+        if (isSiteChrome(el) || isTransparentOverlay(el)) continue;
+        if (el.tagName === 'IFRAME') {
+          const er = el.getBoundingClientRect();
+          if (er.width >= rect.width * 0.5 && er.height >= rect.height * 0.5) {
+            blocked = true;
+          }
+          break;
+        }
+      }
+      if (!blocked) return true;
     }
-    return true;
+    return false;
   }
 
   function hideSlot(slot) {
+    if (!slot || !slot.overlay) return;
     slot.overlay.classList.remove('zdm-visible');
     slot.overlay.style.visibility = 'hidden';
     if (slot.menu) slot.menu.classList.remove('zdm-menu-open');
   }
 
   function placeSlot(slot) {
+    if (!slot) return false;
     if (!pageOn) {
-      if (slot && slot.overlay) hideSlot(slot);
-      return;
+      if (slot.overlay) hideSlot(slot);
+      return false;
     }
     if (!slotWindowLive(slot)) {
       retireSlot(slot);
-      return;
+      return false;
     }
     if (frameHidden(slot.iframe)) {
       hideSlot(slot);
-      return;
+      return false;
     }
-    const rect = slot.iframe.getBoundingClientRect();
+    const baseRect = slot.iframe.getBoundingClientRect();
+    const rect = (slot.childRect && slot.childRect.width >= 80 && slot.childRect.height >= 80)
+      ? {
+          left: Math.max(baseRect.left, Math.min(baseRect.right - 80, slot.childRect.left)),
+          top: Math.max(baseRect.top, Math.min(baseRect.bottom - 80, slot.childRect.top)),
+          width: Math.min(baseRect.width, slot.childRect.width),
+          height: Math.min(baseRect.height, slot.childRect.height),
+        }
+      : baseRect;
     if (rect.width < 80 || rect.height < 80 || !frameInFront(slot.iframe)) {
       hideSlot(slot);
-      return;
+      return false;
+    }
+    const viewH = window.innerHeight || 0;
+    const viewW = window.innerWidth || 0;
+    const bottom = rect.top + rect.height;
+    const right = rect.left + rect.width;
+    if (bottom <= 8 || rect.top >= viewH - 8 || right <= 8 || rect.left >= viewW - 8) {
+      hideSlot(slot);
+      return false;
     }
     const btnH = slot.btn.offsetHeight || 36;
     const offset = buttonTopOffset(rect.top, rect.top, btnH);
     slot.overlay.style.position = 'fixed';
+    slot.overlay.style.zIndex = '2147483647';
     slot.overlay.style.left = rect.left + 'px';
     slot.overlay.style.top = rect.top + 'px';
     slot.overlay.style.width = rect.width + 'px';
@@ -5058,20 +5375,52 @@
     slot.overlay.classList.add('zdm-visible');
     slot.btn.style.top = offset + 'px';
     slot.menu.style.top = (offset + btnH + 6) + 'px';
+    return true;
+  }
+
+  function pruneStaleRelays() {
+    for (const [k, rec] of Array.from(slotRelays.entries())) {
+      if (!slotRelays.has(k)) continue;
+      if (rec && rec.iframe && document.contains(rec.iframe)) {
+        try {
+          if (rec.iframe.contentWindow === rec.target) continue;
+        } catch { /* closed cross-origin frame */ }
+      }
+      slotRelays.delete(k);
+      if (!rec) continue;
+      slotRelays.delete(rec.relayId);
+      slotRelays.delete(`${sourceTag(rec.target)}:${rec.childId}`);
+      try { window.parent.postMessage({ source: 'zdm-slot', cmd: 'hide', id: rec.relayId }, '*'); } catch {}
+    }
   }
 
   function watchPlayerFrames() {
-    if (isFramed() || !document.documentElement) return;
+    if (!document.documentElement) return;
     const obs = new MutationObserver((mutations) => {
+      let checkRelays = false;
       for (const change of mutations) {
+        if (change.type === 'childList') {
+          if (isFramed()) checkRelays = true;
+          for (const node of change.removedNodes || []) {
+            if (!node || node.nodeType !== 1) continue;
+            if (node.tagName === 'IFRAME' || (node.querySelector && node.querySelector('iframe'))) {
+              for (const slot of Array.from(slots.values())) {
+                if (!document.contains(slot.iframe)) retireSlot(slot);
+              }
+            }
+          }
+          continue;
+        }
         const frame = change.target;
         if (!frame || frame.tagName !== 'IFRAME') continue;
+        if (isFramed()) checkRelays = true;
         for (const slot of Array.from(slots.values())) {
           if (slot.iframe === frame) retireSlot(slot);
         }
       }
+      if (checkRelays && slotRelays.size) pruneStaleRelays();
     });
-    obs.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['src'] });
+    obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
   }
 
   function makeSlot(source, iframe) {
@@ -5106,6 +5455,12 @@
         setButtonState(btn, 'up');
         return;
       }
+      if (slot._formats && slot._formats.length) {
+        buildQualityMenu(slot, slot._formats, slot._formatTitle || slot.pageTitle || '', slot._menu);
+        menu.classList.add('zdm-menu-open');
+        setButtonState(btn, 'down');
+        return;
+      }
       showMenuSpinner(menu);
       menu.classList.add('zdm-menu-open');
       setButtonState(btn, 'down');
@@ -5120,27 +5475,82 @@
     overlay.appendChild(btn);
     overlay.appendChild(menu);
     overlayRoot().appendChild(overlay);
-    slots.set(source, slot);
     return slot;
   }
 
-  function onSlotMessage(event) {
-    const data = event.data;
-    if (!data || data.source !== 'zdm-slot') return;
-    if (data.cmd === 'click') {
-      try { if (event.source !== window.parent) return; } catch { return; }
-      const entry = tracked.get(data.id);
-      if (entry && entry.btn) entry.btn.click();
+  function relaySlotUp(event, data) {
+    const iframe = frameFor(event.source);
+    if (!iframe || !pageOn) {
+      try { event.source.postMessage({ source: 'zdm-slot', cmd: 'ack', id: data.id, rendered: false }, '*'); } catch {}
       return;
     }
-    if (isFramed()) return;
-    if (!pageOn) return;
+    const key = `${sourceTag(event.source)}:${data.id}`;
+    let rec = slotRelays.get(key);
+    if (!rec) {
+      const relayId = 'r' + (relaySeq++);
+      rec = { relayId, childId: data.id, target: event.source, iframe };
+      slotRelays.set(key, rec);
+      slotRelays.set(relayId, rec);
+    }
+    rec.target = event.source;
+    rec.iframe = iframe;
+    const childRect = translateChildRect(iframe, data.childRect);
+    try {
+      window.parent.postMessage(Object.assign({}, data, {
+        id: rec.relayId,
+        childRect,
+        pageUrl: data.pageUrl || location.href,
+        pageTitle: data.pageTitle || docTitle(),
+        userAgent: data.userAgent || navigator.userAgent,
+      }), '*');
+    } catch {
+      try { event.source.postMessage({ source: 'zdm-slot', cmd: 'ack', id: data.id, rendered: false }, '*'); } catch {}
+    }
+  }
+
+  function onSlotMessage(event) {
+    if (!own()) return;
+    const data = event.data;
+    if (!data || data.source !== 'zdm-slot') return;
+    if (data.cmd === 'click' || data.cmd === 'ack') {
+      try { if (event.source !== window.parent) return; } catch { return; }
+      const relay = slotRelays.get(data.id);
+      if (relay && relay.target) {
+        try { relay.target.postMessage(Object.assign({}, data, { id: relay.childId }), '*'); } catch {}
+        return;
+      }
+      const entry = tracked.get(data.id);
+      if (!entry) return;
+      if (data.cmd === 'click' && entry.btn) entry.btn.click();
+      if (data.cmd === 'ack') {
+        entry._parentAckRendered = !!data.rendered;
+        entry._parentAckAt = Date.now();
+        if (!data.rendered && entry.visible) updatePosition(entry);
+      }
+      return;
+    }
+    if (isFramed()) {
+      relaySlotUp(event, data);
+      return;
+    }
+    if (!pageOn) {
+      try { event.source.postMessage({ source: 'zdm-slot', cmd: 'ack', id: data.id, rendered: false }, '*'); } catch {}
+      return;
+    }
     const iframe = frameFor(event.source);
-    if (!iframe) return;
-    let slot = slots.get(event.source);
-    if (!slot) slot = makeSlot(event.source, iframe);
+    if (!iframe) {
+      try { event.source.postMessage({ source: 'zdm-slot', cmd: 'ack', id: data.id, rendered: false }, '*'); } catch {}
+      return;
+    }
+    const key = `${sourceTag(event.source)}:${data.id || 0}`;
+    let slot = slots.get(key);
+    if (!slot) {
+      slot = makeSlot(event.source, iframe);
+      slots.set(key, slot);
+    }
     slot.iframe = iframe;
     slot.id = data.id || slot.id;
+    slot.childRect = data.childRect ? translateChildRect(iframe, data.childRect) : null;
     if (data.pageUrl) slot.pageUrl = data.pageUrl;
     if (data.pageTitle) slot.pageTitle = data.pageTitle;
     if (data.userAgent) slot.userAgent = data.userAgent;
@@ -5151,21 +5561,25 @@
       return;
     }
     if (data.cmd === 'show') {
-      placeSlot(slot);
+      const rendered = placeSlot(slot);
+      try { event.source.postMessage({ source: 'zdm-slot', cmd: 'ack', id: slot.id, rendered }, '*'); } catch {}
       return;
     }
     if (data.cmd === 'wait') {
-      placeSlot(slot);
+      const rendered = placeSlot(slot);
+      try { event.source.postMessage({ source: 'zdm-slot', cmd: 'ack', id: slot.id, rendered }, '*'); } catch {}
       showMenuSpinner(slot.menu);
       slot.menu.classList.add('zdm-menu-open');
       return;
     }
     if (data.cmd === 'formats') {
-      placeSlot(slot);
+      const rendered = placeSlot(slot);
+      try { event.source.postMessage({ source: 'zdm-slot', cmd: 'ack', id: slot.id, rendered }, '*'); } catch {}
       if (data.transcript && data.transcript.url) slot.transcript = data.transcript;
       slot._formats = data.formats || [];
       slot._formatTitle = data.title || slot.pageTitle || '';
       slot._menu = usableMenu(data.menu);
+      if (!slot.menu.classList.contains('zdm-menu-open')) return;
       buildQualityMenu(slot, slot._formats, slot._formatTitle, slot._menu);
       slot.menu.classList.add('zdm-menu-open');
     }
@@ -5225,6 +5639,11 @@
     document.addEventListener('visibilitychange', refreshAfterIdle);
     window.addEventListener('focus', refreshAfterIdle);
     window.addEventListener('pagehide', (event) => {
+      if (isFramed()) {
+        for (const entry of tracked.values()) {
+          if (entry && entry.framed) tellParent(entry, 'hide');
+        }
+      }
       if (event.persisted) dropPort();
     });
     window.addEventListener('pageshow', refreshAfterIdle);
@@ -5282,6 +5701,10 @@
     }, true);
 
     setInterval(() => {
+      if (!own()) {
+        halt();
+        return;
+      }
       scanForVideos();
       checkUncoveredVideo();
     }, 400);

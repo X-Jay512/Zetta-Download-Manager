@@ -3,7 +3,7 @@ const DEFAULTS = { qualityMode: 'full', fpsDisplay: '60', contextMenu: true };
 const SIZE_PRESETS = ['102400', '512000', '1048576'];
 const DEFAULT_EXTENSIONS = [
   '3gp', '7z', 'aac', 'ace', 'aif', 'apk', 'arj', 'asf', 'avi', 'bin', 'bz2',
-  'exe', 'flv', 'gz', 'gzip', 'img', 'iso', 'lzh', 'm4a', 'm4v', 'mkv', 'mov',
+  'exe', 'flac', 'flv', 'gz', 'gzip', 'img', 'iso', 'lzh', 'm4a', 'm4v', 'mkv', 'mov',
   'mp3', 'mp4', 'mpa', 'mpe', 'mpeg', 'mpg', 'msi', 'msu', 'ogg', 'ogv', 'pdf',
   'ppt', 'pptx', 'plj', 'pps', 'qt', 'ra', 'rar', 'rm', 'rmvb', 'sea', 'sit',
   'sitx', 'tar', 'tif', 'tiff', 'wav', 'webm', 'wma', 'wmv', 'z', 'zip', 'xz',

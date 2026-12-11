@@ -364,6 +364,7 @@
 
   const imageOnlyList = (text) => {
     if (!/#EXTM3U/i.test(text || '')) return false;
+    if (/#EXT-X-(?:STREAM-INF|MEDIA|KEY|MAP)\b/i.test(text)) return false;
     const rows = String(text).split(/\r?\n/).map((line) => line.trim()).filter((line) => line && line[0] !== '#');
     return rows.length > 0 && rows.every((line) => /\.(jpe?g|png|webp|gif|avif)(\?|#|$)/i.test(line));
   };
@@ -770,6 +771,19 @@
     event.preventDefault();
   });
 
+  const headMatchesPlaylist = (buf) => {
+    try {
+      const bytes = buf instanceof ArrayBuffer
+        ? new Uint8Array(buf, 0, Math.min(96, buf.byteLength))
+        : (buf && ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset || 0, Math.min(96, buf.byteLength || 0)) : null);
+      if (!bytes || !bytes.length) return false;
+      const head = new TextDecoder().decode(bytes);
+      return /^\s*(?:\uFEFF)?(?:#EXTM3U\b|<MPD[\s>])/i.test(head);
+    } catch {
+      return false;
+    }
+  };
+
   if (origFetch) {
     window.fetch = function (input, init) {
       const pending = origFetch.apply(this, arguments);
@@ -782,6 +796,35 @@
           if ((looksPlaylist(url, type) || looksDocument(type) || (isThreadsHost && /api\//i.test(url))) && (!length || length <= 8000000)) {
             res.clone().text().then((text) => {
               takeBody(url, type, text);
+            }).catch(() => {});
+          } else if (res && res.body && (!length || length <= 1500000) &&
+                     !/^(?:video|audio|font)\//i.test(type) &&
+                     !/\.(?:mp4|m4s|ts|webm|woff2?|css|mp3|m4a|flac|wav|ogg)(?:\?|#|$)/i.test(url)) {
+            const reader = res.clone().body.getReader();
+            reader.read().then((first) => {
+              if (!first || first.done || !first.value) return;
+              if (!headMatchesPlaylist(first.value)) {
+                reader.cancel().catch(() => {});
+                return;
+              }
+              const chunks = [first.value];
+              let total = first.value.byteLength;
+              const pull = () => reader.read().then((step) => {
+                if (!step || step.done) {
+                  const merged = new Uint8Array(total);
+                  let offset = 0;
+                  for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+                  takeBody(url, type, new TextDecoder().decode(merged));
+                  return;
+                }
+                if (step.value) {
+                  total += step.value.byteLength;
+                  if (total > 1500000) { reader.cancel().catch(() => {}); return; }
+                  chunks.push(step.value);
+                }
+                return pull();
+              });
+              return pull();
             }).catch(() => {});
           }
         } catch { /* leave the original response untouched */ }
@@ -815,7 +858,7 @@
               _rememberCdn(url, type, length || this.response.byteLength, _sig(this.response));
             } catch {}
           }
-          if (!(this.response && (looksPlaylist(url, type) || looksDocument(type)))) return;
+          if (!(this.response && (looksPlaylist(url, type) || looksDocument(type) || headMatchesPlaylist(this.response)))) return;
           text = new TextDecoder().decode(this.response);
         } else if (responseType && responseType !== 'text') {
           return;
@@ -830,9 +873,58 @@
     return origSend.apply(this, arguments);
   };
 
-  const publishUrl = (url) => {
+  const postPlayerSources = (list) => {
+    if (!Array.isArray(list) || !list.length) return;
+    const rows = [];
+    const seen = new Set();
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rawUrl = item.src || item.file || item.url || '';
+      if (!rawUrl || typeof rawUrl !== 'string') continue;
+      let abs = '';
+      try { abs = new URL(rawUrl.trim(), location.href).href; } catch { continue; }
+      if (!/^https?:/i.test(abs) || seen.has(abs)) continue;
+      const mime = String(item.type || '');
+      if (mime && !/video|mpegurl|mp4|webm/i.test(mime)) continue;
+      if (/\.(jpe?g|png|webp|gif|vtt|srt)(\?|#|$)/i.test(abs)) continue;
+      seen.add(abs);
+      const labelText = String(item.label || item.quality || '').trim();
+      const resRaw = item.res != null ? String(item.res).trim() : (item.height != null ? String(item.height).trim() : '');
+      const pMatch = (labelText + ' ' + abs).match(/(\d{3,4})\s*p/i);
+      const dMatch = /^\d{3,4}$/.test(resRaw) ? resRaw : '';
+      const height = pMatch ? Number(pMatch[1]) : (dMatch ? Number(dMatch) : 0);
+      const quality = labelText || (height ? `${height}p` : 'Video');
+      const isHls = /mpegurl/i.test(mime) || /\.m3u8(\?|#|$)/i.test(abs);
+      const ext = isHls ? 'm3u8' : (/webm/i.test(mime) || /\.webm(\?|#|$)/i.test(abs) ? 'webm' : 'mp4');
+      rows.push({
+        url: abs,
+        ext,
+        quality,
+        height,
+        hasVideo: true,
+        hasAudio: true,
+        direct: !isHls,
+        samePost: true,
+      });
+    }
+    if (!rows.length) return;
+    rows.sort((a, b) => (b.height || 0) - (a.height || 0));
+    try {
+      window.postMessage({ source: 'zdm-player-sources', pageUrl: location.href, formats: rows }, '*');
+    } catch { /* the page can ignore the message */ }
+  };
+
+  const scanRuntimePlayerVars = () => {
+    try {
+      if (Array.isArray(window.video_sources) && window.video_sources.length) {
+        postPlayerSources(window.video_sources);
+      }
+    } catch { /* leave page globals alone */ }
+  };
+
+  const publishUrl = (url, forcePlaylist = false) => {
     if (!url || !/^https?:/i.test(String(url))) return;
-    if (!/\.(m3u8|mpd)(\?|#|$)/i.test(String(url))) return;
+    if (!forcePlaylist && !/\.(m3u8|mpd)(\?|#|$)/i.test(String(url))) return;
     if (thumbListUrl(url)) {
       postThumb(url);
       return;
@@ -841,14 +933,34 @@
     try { window.postMessage({ source: 'zdm-hls-url', url: String(url) }, '*'); } catch { /* the page can ignore the message */ }
   };
 
+  const pullPlaylistItems = (items) => {
+    const arr = Array.isArray(items) ? items : (items ? [items] : []);
+    for (const item of arr) {
+      if (!item) continue;
+      if (typeof item === 'string') { publishUrl(item); continue; }
+      const itemType = String(item.type || '');
+      const isStream = /^(?:hls|dash)$/i.test(itemType) || /mpegurl|dash\+xml/i.test(itemType);
+      if (item.file) publishUrl(item.file, isStream);
+      if (item.src) publishUrl(item.src, isStream);
+      if (item.sources) pullPlaylistItems(item.sources);
+    }
+  };
+
   const pullSetup = (config) => {
     if (!config) return;
-    publishUrl(config.file);
+    if (Array.isArray(config)) {
+      pullPlaylistItems(config);
+      return;
+    }
+    const cfgType = String(config.type || '');
+    const cfgStream = /^(?:hls|dash)$/i.test(cfgType) || /mpegurl|dash\+xml/i.test(cfgType);
+    if (config.file) publishUrl(config.file, cfgStream);
+    if (config.playlist) pullPlaylistItems(config.playlist);
     const sources = config.sources;
     const list = Array.isArray(sources) ? sources : (sources ? [sources] : []);
-    for (const item of list) {
-      if (!item) continue;
-      publishUrl(typeof item === 'string' ? item : (item.file || item.src));
+    if (list.length) {
+      pullPlaylistItems(list);
+      postPlayerSources(list.map((it) => (typeof it === 'string' ? { url: it } : it)));
     }
   };
 
@@ -863,6 +975,14 @@
           return orig(config);
         };
         api.__zdmSetup = true;
+      }
+      if (api && typeof api.load === 'function' && !api.__zdmLoad) {
+        const origLoad = api.load.bind(api);
+        api.load = function (playlist) {
+          try { pullSetup(playlist); } catch { /* leave the player load alone */ }
+          return origLoad(playlist);
+        };
+        api.__zdmLoad = true;
       }
       return api;
     };
@@ -958,10 +1078,16 @@
   }, true);
 
   armJw();
+  scanRuntimePlayerVars();
+  if (document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', scanRuntimePlayerVars, { once: true });
+    document.addEventListener('play', scanRuntimePlayerVars, true);
+  }
   let armTries = 0;
   const armTimer = setInterval(() => {
     armTries += 1;
     armJw();
+    if (armTries <= 6) scanRuntimePlayerVars();
     if (armTries > 20) clearInterval(armTimer);
   }, 500);
 })();
