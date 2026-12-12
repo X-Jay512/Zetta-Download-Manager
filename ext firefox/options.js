@@ -13,14 +13,7 @@ const CATALOG = [...new Set([
   ...DEFAULT_EXTENSIONS,
   'flac',
 ])].sort();
-const DEFAULT_HOSTS = [
-  '*.update.microsoft.com',
-  'download.windowsupdate.com',
-  '*.download.windowsupdate.com',
-  'siteseal.thawte.com',
-  'ecom.cimet2.com',
-  '*.voice2page.com',
-];
+const DEFAULT_HOSTS = [];
 const SORT_FIELDS = ['video', 'music', 'programs', 'compressed', 'documents', 'images'];
 const sortValues = { video: '', music: '', programs: '', compressed: '', documents: '', images: '' };
 let sortKey = 'video';
@@ -128,8 +121,10 @@ async function loadCapture() {
     if (findMedia) findMedia.checked = catchSettings.sniffVideos !== false;
     silent.checked = catchSettings.addSilently === true;
     applySizePreset(catchSettings.minCaptureKB);
-    const stored = (types.extensions || []).map((ext) => String(ext).replace(/^\./, '').toLowerCase()).filter(Boolean);
-    enabledExtensions = new Set((stored.length ? stored : DEFAULT_EXTENSIONS).filter((ext) => !deletedExtensions.has(ext)));
+    const stored = Array.isArray(types.extensions)
+      ? types.extensions.map((ext) => String(ext).replace(/^\./, '').toLowerCase()).filter(Boolean)
+      : DEFAULT_EXTENSIONS;
+    enabledExtensions = new Set(stored.filter((ext) => !deletedExtensions.has(ext)));
     paintExtensionChips();
     ignored.value = (types.skipAddresses || []).join('\n');
     const hosts = document.getElementById('hosts');
@@ -138,8 +133,7 @@ async function loadCapture() {
     SORT_FIELDS.forEach((key) => {
       sortValues[key] = (patterns[key] || []).join('\n');
     });
-    sortKey = 'video';
-    showSort('video', true);
+    showSort(sortKey, true);
     setAppStatus('Connected to ZDM.', true);
   } catch {
     setAppStatus('App is not running', false);
@@ -179,6 +173,16 @@ async function saveCapture() {
   } catch {
     setAppStatus('App is not running', false);
   }
+}
+
+let saveTimer = 0;
+function saveSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveCapture, 500);
+}
+for (const id of ['hosts', 'ignored', 'sort-sites', 'min-kb']) {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('input', saveSoon);
 }
 
 document.addEventListener('change', (event) => {
@@ -307,6 +311,7 @@ document.addEventListener('change', (event) => {
     }),
   }).then((res) => {
     if (!res.ok) throw new Error('down');
+    chrome.storage.local.set({ qualityMode: next.qualityMode, fpsDisplay: next.fpsDisplay });
     chrome.runtime.sendMessage({ type: 'settings-changed' });
     setStatus('Saved. The page updates when you open its tab.');
   }).catch(() => {
@@ -332,4 +337,14 @@ function loadQualityForm() {
 }
 
 loadQualityForm();
-setInterval(loadCapture, 3000);
+let appUp = null;
+async function pingApp() {
+  let ok = false;
+  try { ok = (await fetch(APP + '/ping?t=' + Date.now(), { cache: 'no-store' })).ok; } catch { ok = false; }
+  if (ok === appUp) return;
+  const cameBack = ok && appUp === false;
+  appUp = ok;
+  setAppStatus(ok ? 'Connected to ZDM.' : 'App is not running', ok);
+  if (cameBack) loadCapture();
+}
+setInterval(pingApp, 3000);

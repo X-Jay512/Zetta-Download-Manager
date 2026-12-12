@@ -669,12 +669,14 @@
   }
 
   function applyCatch(catchSettings, active) {
+    const sniffOn = !catchSettings || catchSettings.sniffVideos !== false;
     if (typeof active !== 'boolean') {
       if (!catchSettings) pageOn = true;
+      else pageOn = pageOn && sniffOn;
       return;
     }
     const wasOn = pageOn;
-    pageOn = active;
+    pageOn = active && sniffOn;
     if (!pageOn) {
       for (const entry of tracked.values()) hideEntry(entry);
       for (const slot of slots.values()) {
@@ -2867,7 +2869,7 @@
           qualityMem.set(msg.cacheKey, { formats: msg.formats, title: msg.title, transcript: msg.transcript || null, menu: usableMenu(msg.menu) });
         }
         if (entry && Array.isArray(msg.cookieHosts)) entry.cookieHosts = msg.cookieHosts;
-        if (!entry || (!entry.pinned && entry.id !== activeId && !(entry.menu && entry.menu.classList.contains('zdm-menu-open'))) || stale) return;
+        if (!entry || (!entry.pinned && entry.id !== activeId && !entry.visible && !(entry.menu && entry.menu.classList.contains('zdm-menu-open'))) || stale) return;
         if (msg.transcript && msg.transcript.url) entry.transcript = msg.transcript;
         let formats = msg.formats;
         if ((!formats || !formats.length) && entry.video) {
@@ -3830,6 +3832,8 @@
     for (const other of tracked.values()) {
       if (other === entry || other.pinned || !other.video || !document.contains(other.video)) continue;
       if (other.id > entry.id) continue;
+      if (isTransparentOverlay(other.video)) continue;
+      if (!entry.video.paused && other.video.paused) continue;
       let otherBox;
       try { otherBox = playerBox(other.video).getBoundingClientRect(); } catch { continue; }
       if (otherBox.width < MIN_VIDEO_SIZE || otherBox.height < MIN_VIDEO_SIZE) continue;
@@ -3937,6 +3941,12 @@
   function shouldPrefer(next, current) {
     if (!current || !current.video || !document.contains(current.video)) return true;
     if (!onScreen(current.video) || videoCovered(current.video)) return true;
+    if (suppressedStack(current)) return true;
+    const held = hoverLive();
+    if (held) {
+      if (next === held && current !== held) return true;
+      if (current === held && next !== held) return false;
+    }
     const a = viewFocus(next.video);
     const b = viewFocus(current.video);
     if (a.centerIn && !b.centerIn && a.area >= b.area * 0.5) return true;
@@ -3946,12 +3956,94 @@
     return a.area > b.area;
   }
 
+  let hoverEntry = null;
+  let hoverAt = 0;
+  let hoverPoint = null;
+  let hoverTimer = 0;
+  const HOVER_GRACE = 450;
+
+  function pointIn(rect) {
+    return !!(rect && hoverPoint
+      && hoverPoint.x >= rect.left && hoverPoint.x <= rect.right
+      && hoverPoint.y >= rect.top && hoverPoint.y <= rect.bottom);
+  }
+
+  function pointerOverEntry(entry) {
+    if (!hoverPoint || !entry || !entry.video) return false;
+    try {
+      if (pointIn(playerBox(entry.video).getBoundingClientRect())) return true;
+      if (entry.btn && pointIn(entry.btn.getBoundingClientRect())) return true;
+      if (entry.menu && entry.menu.classList.contains('zdm-menu-open') && pointIn(entry.menu.getBoundingClientRect())) return true;
+    } catch { /* the node went away */ }
+    return false;
+  }
+
+  function hoverLive() {
+    const entry = hoverEntry;
+    if (!entry || !tracked.has(entry.id) || !document.contains(entry.video)) {
+      hoverEntry = null;
+      return null;
+    }
+    if (pointerOverEntry(entry)) return entry;
+    if (Date.now() - hoverAt <= HOVER_GRACE) return entry;
+    hoverEntry = null;
+    return null;
+  }
+
+  function entryAtPoint(x, y) {
+    let best = null;
+    let bestArea = Infinity;
+    for (const entry of tracked.values()) {
+      if (entry.pinned || !entry.video || !document.contains(entry.video)) continue;
+      const r = playerBox(entry.video).getBoundingClientRect();
+      if (r.width < MIN_VIDEO_SIZE || r.height < MIN_VIDEO_SIZE) continue;
+      if (x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+      if (videoCovered(entry.video)) continue;
+      if (suppressedStack(entry)) continue;
+      const area = r.width * r.height;
+      if (area < bestArea) {
+        best = entry;
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+
+  // With several videos on screen the button follows the one under the mouse.
+  function resolveHover() {
+    hoverTimer = 0;
+    if (!own() || !pageOn || isInstagram() || !hoverPoint) return;
+    const hit = entryAtPoint(hoverPoint.x, hoverPoint.y);
+    if (!hit) return;
+    hoverEntry = hit;
+    hoverAt = Date.now();
+    const current = activeId != null ? tracked.get(activeId) : null;
+    if (current === hit) {
+      if (!hit.visible) updatePosition(hit);
+      return;
+    }
+    if (current && current.menu && current.menu.classList.contains('zdm-menu-open')) return;
+    onVideoPlay(hit);
+  }
+
+  function onHoverMove(event) {
+    if (!own()) return;
+    hoverPoint = { x: event.clientX, y: event.clientY };
+    if (hoverEntry && pointerOverEntry(hoverEntry)) hoverAt = Date.now();
+    const node = event.target;
+    if (node && node.nodeType === 1 && isExtensionUi(node)) return;
+    if (!pageOn || isInstagram()) return;
+    if (hoverTimer) clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(resolveHover, 110);
+  }
+
   function focusedEntry() {
     let best = null;
     let bestScore = null;
     for (const other of tracked.values()) {
       if (other.pinned || !document.contains(other.video)) continue;
       if (videoCovered(other.video)) continue;
+      if (suppressedStack(other)) continue;
       if (!heldInView(other.video)) continue;
       if (!onScreen(other.video) && !viewFocus(other.video).centerIn) continue;
       const score = viewFocus(other.video);
@@ -4626,6 +4718,54 @@
     return viewTop - rectTop;
   }
 
+  // The button hangs above the video's top-right. Any caption, header, or
+  // other element in that spot moves it inside the same corner.
+  function occupiedAbove(box, owner) {
+    const gap = 8;
+    const btn = 38;
+    const top = box.top || 0;
+    const edge = Number.isFinite(box.right) ? box.right : ((box.left || 0) + (box.width || 0));
+    const stripTop = top - gap - btn;
+    const stripBottom = top - 2;
+    if (stripBottom < gap) return false;
+    const x1 = Math.max(4, edge - gap - btn);
+    const x2 = edge - gap;
+    const viewW = window.innerWidth || 0;
+    const viewH = window.innerHeight || 0;
+    if (x2 - x1 < 12) return false;
+    const points = [
+      [(x1 + x2) / 2, (Math.max(stripTop, 0) + stripBottom) / 2],
+      [x1 + 4, Math.max(stripTop, 0) + 6],
+      [x2 - 4, stripBottom - 4],
+    ];
+    for (const [x, y] of points) {
+      if (x < 0 || x > viewW || y < 0 || y > viewH) continue;
+      let stack = [];
+      try { stack = document.elementsFromPoint(x, y) || []; } catch { continue; }
+      for (const el of stack) {
+        if (!el || el === document.body || el === document.documentElement) break;
+        if (el.closest && el.closest('.zdm-overlay, .zdm-root')) continue;
+        if (owner && (el === owner || (owner.contains && owner.contains(el)))) continue;
+        if (owner && el.contains && el.contains(owner)) continue;
+        if (isTransparentOverlay(el)) continue;
+        if (isSiteChrome(el)) continue;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function parkButton(btn, menu) {
+    if (btn) {
+      btn.style.right = '';
+      btn.style.left = '';
+    }
+    if (menu) {
+      menu.style.right = '';
+      menu.style.left = '';
+    }
+  }
+
   function isFramed() {
     try { return window.parent !== window; } catch { return true; }
   }
@@ -4697,6 +4837,7 @@
     }
     if (!stack || !stack.length) return false;
     const box = playerBox(video);
+    let card;
     for (let i = 0; i < stack.length; i++) {
       const el = stack[i];
       if (!el || el === document.documentElement || el === document.body) continue;
@@ -4706,20 +4847,64 @@
       if (el === video || el === box || box.contains(el) || el.contains(box) || el.contains(video) || video.contains(el)) {
         return false;
       }
+      if (card === undefined) card = ownCard(video);
+      if (card && card.contains(el)) continue;
       let er;
       try { er = el.getBoundingClientRect(); }
       catch { continue; }
       if (er.width >= Math.min(rect.width, 80) * 0.55 && er.height >= Math.min(rect.height, 80) * 0.55) {
+        if (document.documentElement.hasAttribute('data-zdm-debug')) {
+          try { console.log('[ZDM-COVER]', video, 'covered by', el); } catch { /* ignore */ }
+        }
         return true;
       }
     }
     return false;
   }
 
+  // Layers that sit inside the player's own card (controls, click shield) are
+  // the player itself. They must not count as something covering the video.
+  function ownCard(video) {
+    let vr;
+    try { vr = video.getBoundingClientRect(); } catch { return null; }
+    const base = vr.width * vr.height;
+    let card = null;
+    let node = video.parentElement;
+    for (let i = 0; i < 6 && node && node !== document.body && node !== document.documentElement; i++) {
+      if (node.querySelectorAll && node.querySelectorAll('video').length > 1) break;
+      const r = node.getBoundingClientRect();
+      if (base > 0 && r.width * r.height > base * 3) break;
+      card = node;
+      node = node.parentElement;
+    }
+    return card;
+  }
+
+  // In a tight grid the button above a tile lands on the tile above it.
+  function crowdedAbove(entry, box) {
+    if (tracked.size < 2) return false;
+    for (const other of tracked.values()) {
+      if (other === entry || other.pinned || !other.video || !document.contains(other.video)) continue;
+      let r;
+      try { r = playerBox(other.video).getBoundingClientRect(); } catch { continue; }
+      if (r.width < MIN_VIDEO_SIZE || r.height < MIN_VIDEO_SIZE) continue;
+      const overlapX = Math.min(r.right, box.right) - Math.max(r.left, box.left);
+      if (overlapX < 20) continue;
+      if (r.top < box.top && r.bottom > box.top - 56 && r.bottom <= box.top + 6) return true;
+    }
+    return false;
+  }
+
+  // A video stacked under an earlier one on the same player never gets the button.
+  function suppressedStack(entry) {
+    return !!entry && !entry.pinned && !isInstagram() && stackedOnVideo(entry);
+  }
+
   function promoteUncovered(skip) {
     for (const other of tracked.values()) {
       if (other === skip || other.pinned) continue;
       if (!document.contains(other.video) || other.video.paused) continue;
+      if (suppressedStack(other)) continue;
       if (!onScreen(other.video) || videoCovered(other.video)) continue;
       onVideoPlay(other);
       return true;
@@ -4750,11 +4935,14 @@
       return;
     }
     let target = entry;
-    const best = focusedEntry();
-    if (best && best !== entry && shouldPrefer(best, entry)) target = best;
-    const current = activeId != null ? tracked.get(activeId) : null;
-    if (current && current !== target && current.visible && current.menu && current.menu.classList.contains('zdm-menu-open')) return;
-    if (current && current !== target && current.visible && !shouldPrefer(target, current)) return;
+    if (!isInstagram()) {
+      const best = focusedEntry();
+      if (best && best !== entry && shouldPrefer(best, entry)) target = best;
+      const current = activeId != null ? tracked.get(activeId) : null;
+      if (current && current !== target && current.visible && current.menu && current.menu.classList.contains('zdm-menu-open')) return;
+      if (current && current !== target && current.visible && !shouldPrefer(target, current)) return;
+    }
+    if (suppressedStack(target)) return;
     if (target.video.paused && !heldInView(target.video) && !engagedVideo(target.video)) return;
     if (!heldInView(target.video)) return;
     if (videoCovered(target.video)) {
@@ -4780,10 +4968,15 @@
     entry._reelKey = facebookReelKey(entry.video);
     entry._playItemUrl = (isX() || isYouTube() || (isFacebook() && !isStoryPage())) ? (postUrlFor(entry.video) || '') : '';
     activeId = entry.id;
-    for (const other of tracked.values()) {
-      other.menu.replaceChildren();
-      other.menu.classList.remove('zdm-menu-open');
-      if (other !== entry && !other.pinned) hideEntry(other);
+    if (isInstagram()) {
+      entry.menu.replaceChildren();
+      entry.menu.classList.remove('zdm-menu-open');
+    } else {
+      for (const other of tracked.values()) {
+        other.menu.replaceChildren();
+        other.menu.classList.remove('zdm-menu-open');
+        if (other !== entry && !other.pinned) hideEntry(other);
+      }
     }
     entry.visible = false;
     entry.rect = null;
@@ -4919,7 +5112,7 @@
 
     if (releaseIfCovered(entry)) return;
 
-    if (!entry.pinned && entry.id !== activeId) {
+    if (!isInstagram() && !entry.pinned && entry.id !== activeId) {
       hideEntry(entry);
       return;
     }
@@ -4968,13 +5161,13 @@
       hideEntry(entry);
       return;
     }
-    if (!entry.pinned && stackedOnVideo(entry)) {
+    if (!isInstagram() && !entry.pinned && stackedOnVideo(entry)) {
       hideEntry(entry);
       return;
     }
 
     const box = playerBox(video).getBoundingClientRect();
-    let renderInsideTop = !entry.pinned && isX();
+    let renderInsideTop = !entry.pinned && (isX() || crowdedAbove(entry, box) || occupiedAbove(box, video));
     if (isFramed()) {
       entry.framed = true;
       tellParent(entry, 'show');
@@ -5014,6 +5207,7 @@
     const offset = buttonTopOffset(box.top, rect.top, btnH, renderInsideTop);
     entry.btn.style.top = offset + 'px';
     if (entry.menu) entry.menu.style.top = (offset + btnH + 6) + 'px';
+    parkButton(entry.btn, entry.menu);
     entry.overlay.classList.add('zdm-visible');
     entry.visible = true;
     entry.rect = {
@@ -5057,8 +5251,8 @@
         else hideEntry(entry);
         continue;
       }
-      if (ie.isIntersecting && (!entry.video.paused || dedicatedPlayer(entry.video))) onVideoPlay(entry);
-      if (entry.id !== activeId) {
+      if (ie.isIntersecting && (isInstagram() || !entry.video.paused || dedicatedPlayer(entry.video))) onVideoPlay(entry);
+      if (!isInstagram() && entry.id !== activeId) {
         hideEntry(entry);
         continue;
       }
@@ -5185,6 +5379,18 @@
 
   function checkUncoveredVideo() {
     if (!pageOn) return;
+    if (isInstagram()) {
+      for (const other of tracked.values()) {
+        if (other.pinned || !document.contains(other.video)) continue;
+        if (!onScreen(other.video) || videoCovered(other.video)) {
+          if (other.visible) hideEntry(other);
+          continue;
+        }
+        if (other.visible) updatePosition(other);
+        else onVideoPlay(other);
+      }
+      return;
+    }
     const focus = focusedEntry();
     const entry = activeId != null ? tracked.get(activeId) : null;
     if (focus && (!entry || focus.id !== entry.id) && (!entry || !entry.visible || shouldPrefer(focus, entry))) {
@@ -5208,6 +5414,7 @@
     for (const other of tracked.values()) {
       if (!document.contains(other.video) || other.pinned) continue;
       if (other.video.paused && !dedicatedPlayer(other.video)) continue;
+      if (suppressedStack(other)) continue;
       if (!onScreen(other.video) || videoCovered(other.video)) continue;
       onVideoPlay(other);
       return;
@@ -5364,7 +5571,7 @@
       return false;
     }
     const btnH = slot.btn.offsetHeight || 36;
-    const offset = buttonTopOffset(rect.top, rect.top, btnH);
+    const offset = buttonTopOffset(rect.top, rect.top, btnH, occupiedAbove(rect, slot.iframe));
     slot.overlay.style.position = 'fixed';
     slot.overlay.style.zIndex = '2147483647';
     slot.overlay.style.left = rect.left + 'px';
@@ -5375,6 +5582,7 @@
     slot.overlay.classList.add('zdm-visible');
     slot.btn.style.top = offset + 'px';
     slot.menu.style.top = (offset + btnH + 6) + 'px';
+    parkButton(slot.btn, slot.menu);
     return true;
   }
 
@@ -5620,6 +5828,7 @@
     });
 
     hookHistory();
+    document.addEventListener('pointermove', onHoverMove, { capture: true, passive: true });
     document.addEventListener('pointerdown', (event) => {
       const node = event.target;
       if (!node || node.nodeType !== 1 || isExtensionUi(node)) return;
@@ -5656,6 +5865,7 @@
     let scrollStopTimer3 = 0;
     function snapFocusedAfterScroll() {
       scanForVideos();
+      if (hoverPoint && !isInstagram()) resolveHover();
       const best = focusedEntry();
       if (best) {
         const recycled = syncRecycledEntry(best);

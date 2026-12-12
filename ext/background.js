@@ -66,6 +66,13 @@ function pushSettings() {
   for (const ports of tabPorts.values()) {
     for (const port of ports) safePost(port, msg);
   }
+  try {
+    chrome.tabs.query({}, (tabs) => {
+      for (const tab of tabs || []) {
+        if (tab.id != null) chrome.tabs.sendMessage(tab.id, msg).catch(() => {});
+      }
+    });
+  } catch { /* this browser has no tab list yet */ }
 }
 const EXTRACT_TIMEOUT_MS = 48000;
 
@@ -1160,7 +1167,6 @@ async function runDownloadSteps(tabId, msg, frameId, payload, plan) {
 }
 
 async function handleDownload(tabId, msg, frameId) {
-  if (!interceptAllowed()) return;
   const pageUrl = msg.pageUrl || '';
   const gated = await askGate({
     source: 'menu',
