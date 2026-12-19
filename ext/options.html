@@ -178,13 +178,13 @@
         <h2>Ignore these hosts</h2>
         <button type="button" id="sites-default">Default</button>
       </div>
-      <span class="hint">Exclude entire domains or websites completely so ZDM never catches downloads from them. One host per line. A star is allowed, such as *.update.microsoft.com</span>
+      <span class="hint">Exclude downloads from these hosts. Enter one host per line. Use * to match subdomains.</span>
       <textarea id="hosts" rows="5"></textarea>
       <div class="head" style="margin-top: 18px;">
         <h2>Ignore URL prefixes</h2>
       </div>
       <span class="hint">Exclude specific subfolders or URL paths on a site (such as ads or previews) while still downloading other files from it. One address per line. A star is allowed.</span>
-      <textarea id="ignored" rows="3" placeholder="https://cdn.example.com/ads/"></textarea>
+      <textarea id="ignored" rows="3" placeholder="One URL prefix per line"></textarea>
       <div class="head" style="margin-top: 18px;">
         <h2>Sort these sites</h2>
       </div>
@@ -199,7 +199,7 @@
           <option value="images">Images</option>
         </select>
       </div>
-      <textarea id="sort-sites" rows="3" placeholder="youtube.com"></textarea>
+      <textarea id="sort-sites" rows="3" placeholder="One host per line"></textarea>
       <label>
         Ignore files smaller than
         <span class="row size-row">
