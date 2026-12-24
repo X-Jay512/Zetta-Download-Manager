@@ -100,9 +100,7 @@ Download an **entire playlist** in one go with full control over:
 
 **Firefox and every Firefox-based browser** are supported. Install the add-on from [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/zetta-download-manager/).
 
-**Chromium browsers such as Brave and Edge:** press **Install** inside the program.
-
-**Google Chrome** is not in the Chrome Web Store yet, so the extension has to be added by hand. Follow the [Chrome guide](JS/guid/chrome.md).
+**Google Chrome and all Chromium browsers ** [Chrome Web Store](https://chromewebstore.google.com/detail/zetta-download-manager/eefebcfldbfcejbhifpdjlabnmdahpll?authuser=0&hl=en).
 
 ---
 
