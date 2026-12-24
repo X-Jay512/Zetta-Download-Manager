@@ -287,8 +287,12 @@
     try {
       const key = names?.bindings.playlist;
       const box = key && video.closest('.' + key);
-      if (key && typeof globalThis.jwplayer === 'function' && (box?.id || single)) {
-        const player = box?.id ? globalThis.jwplayer(box.id) : globalThis.jwplayer();
+      // Only an own, player-named factory. Do not invoke arbitrary window
+      // functions, inherited properties or accessor getters from a field list.
+      const factory = key && /^[a-z]{1,24}player$/.test(key) &&
+        Object.getOwnPropertyDescriptor(globalThis, key)?.value;
+      if (typeof factory === 'function' && (box?.id || single)) {
+        const player = Reflect.apply(factory, globalThis, box?.id ? [box.id] : []);
         const container = player?.getContainer?.();
         if (container ? container.contains(video) : single) {
           const item = player?.getPlaylistItem?.();
@@ -302,7 +306,8 @@
     try {
       const key = names?.bindings.current;
       const box = key && video.closest('.' + key.replaceAll('_', '-'));
-      const player = box?.id && globalThis.videojs?.getPlayer?.(box.id);
+      const registry = box?.id && Object.getOwnPropertyDescriptor(globalThis, names.bindings.registry)?.value;
+      const player = registry?.getPlayer?.(box.id);
       if (player?.el?.()?.contains(video)) {
         collect('current', player.currentSources?.(), { bound: true });
         collect('options', player.options?.()?.sources, { bound: true });
@@ -313,8 +318,11 @@
         if (!/^[a-z]{1,12}_?sources$/i.test(name)) continue;
         try {
           // A computed top-level let/const is not a window property.
-          const value = name === 'video_sources' && typeof video_sources !== 'undefined'
-            ? video_sources : Object.getOwnPropertyDescriptor(globalThis, name)?.value;
+          const property = Object.getOwnPropertyDescriptor(globalThis, name);
+          if (property && !('value' in property)) continue;
+          let value = property?.value;
+          if (name === names.bindings.lexical && typeof video_sources !== 'undefined' && video_sources !== value)
+            value = video_sources;
           collect('global', value, { name });
         } catch { /* Binding not initialized. */ }
       }
@@ -359,6 +367,12 @@
   function* playerProps(video, names) {
     try {
       let fiber;
+      const read = (value, role) => {
+        if (!value || typeof value !== 'object') return;
+        const field = names.bindings[role];
+        const key = Object.keys(value).find(k => normalize(k) === field);
+        if (key) return Object.getOwnPropertyDescriptor(value, key)?.value;
+      };
       // A library may insert the video inside a component-owned wrapper.
       for (let node = video, depth = 0; node && depth < 8; node = node.parentElement, ++depth) {
         if (node === document.body || (node !== video && node.querySelectorAll('video').length !== 1)) break;
@@ -370,15 +384,17 @@
           const suffix = key.slice(key.indexOf('$'));
           const props = keys.find(k => matches(k, names.bindings.props) && k.endsWith(suffix));
           const current = props && node[props];
-          if (current && fiber?.alternate?.memoizedProps === current) fiber = fiber.alternate;
+          const alternate = current && read(fiber, 'alternate');
+          if (current && read(alternate, 'state') === current) fiber = alternate;
           break;
         }
       }
-      for (let i = 0; fiber && i < 32; ++i, fiber = fiber.return) {
-        const el = fiber.stateNode;
+      for (let i = 0; fiber && i < 32; ++i, fiber = read(fiber, 'parent')) {
+        const el = read(fiber, 'owner');
         if (el instanceof Element && el !== video &&
             (!el.contains(video) || el === document.body || el.querySelectorAll('video').length !== 1)) break;
-        if (fiber.memoizedProps) yield fiber.memoizedProps;
+        const state = read(fiber, 'state');
+        if (state) yield state;
       }
     } catch { /* The optional component may be unmounted during a swipe. */ }
   }

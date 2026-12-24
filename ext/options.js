@@ -1,4 +1,3 @@
-const APP = 'http://127.0.0.1:29512';
 const DEFAULTS = { qualityMode: 'full', fpsDisplay: '60', contextMenu: true };
 const SIZE_PRESETS = ['102400', '512000', '1048576'];
 const DEFAULT_EXTENSIONS = [
@@ -109,11 +108,7 @@ async function loadCapture() {
   const ignored = document.getElementById('ignored');
   if (!capture) return;
   try {
-    const ping = await fetch(APP + '/ping?t=' + Date.now(), { cache: 'no-store' });
-    if (!ping.ok) throw new Error('down');
-    const res = await fetch(APP + '/settings?t=' + Date.now(), { cache: 'no-store' });
-    if (!res.ok) throw new Error('down');
-    const data = await res.json();
+    const data = await call('/settings');
     const catchSettings = data.catch || {};
     const types = data.types || {};
     capture.checked = catchSettings.interceptDownloads !== false;
@@ -145,10 +140,7 @@ async function saveCapture() {
   if (!capture) return;
   flushSort();
   try {
-    const res = await fetch(APP + '/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    await call('/settings', {
         catch: {
           interceptDownloads: capture.checked,
           sniffVideos: document.getElementById('find-media').checked,
@@ -166,9 +158,8 @@ async function saveCapture() {
             return all;
           }, {}),
         },
-      }),
-    });
-    setAppStatus(res.ok ? 'Saved in ZDM.' : 'ZDM did not save that.', res.ok);
+      });
+    setAppStatus('Saved in ZDM.', true);
     chrome.runtime.sendMessage({ type: 'settings-changed' }).catch(() => {});
   } catch {
     setAppStatus('App is not running', false);
@@ -299,21 +290,16 @@ document.addEventListener('change', (event) => {
   if (!target.name) return;
   if (target.name !== 'qualityMode' && target.name !== 'fpsDisplay') return;
   const next = readForm();
-  fetch(APP + '/settings', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  call('/settings', {
       video: {
         qualityMode: next.qualityMode,
         fpsDisplay: next.fpsDisplay,
         qualityStamp: Date.now(),
       },
-    }),
-  }).then((res) => {
-    if (!res.ok) throw new Error('down');
+    }).then(() => {
     chrome.storage.local.set({ qualityMode: next.qualityMode, fpsDisplay: next.fpsDisplay });
     chrome.runtime.sendMessage({ type: 'settings-changed' });
-    setStatus('Saved. The page updates when you open its tab.');
+    setStatus('Saved. Reopen the quality menu to see changes.');
   }).catch(() => {
     setStatus('Open ZDM to save this.');
   });
@@ -321,10 +307,7 @@ document.addEventListener('change', (event) => {
 
 function loadQualityForm() {
   chrome.storage.local.get(DEFAULTS, writeForm);
-  fetch(APP + '/settings').then((res) => {
-    if (!res.ok) return null;
-    return res.json();
-  }).then((data) => {
+  call('/settings').then((data) => {
     if (!data || !data.quality) return;
     chrome.storage.local.get({ contextMenu: true }, (stored) => {
       writeForm({
@@ -340,7 +323,7 @@ loadQualityForm();
 let appUp = null;
 async function pingApp() {
   let ok = false;
-  try { ok = (await fetch(APP + '/ping?t=' + Date.now(), { cache: 'no-store' })).ok; } catch { ok = false; }
+  try { ok = (await call('/ping')).status === 'ok'; } catch { ok = false; }
   if (ok === appUp) return;
   const cameBack = ok && appUp === false;
   appUp = ok;

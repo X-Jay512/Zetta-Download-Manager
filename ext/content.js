@@ -5,7 +5,7 @@
   root.className = 'zdm-root';
   const players = new Map();
   let prepare = false;
-  let fieldNames = '';
+  let fieldNames = {};
   let port, active, enabled = false, style = 'square', frame = 0, retry = 0, retired = false;
 
   function webUrl(value) {
@@ -189,7 +189,7 @@
       heading, caption, author, rendered };
   }
 
-  function queryPlayer(media, field, detail = '') {
+  function queryPlayer(media, field, detail = '', names = fieldNames[field]) {
     const src = media.currentSrc || media.src;
     let rows = field === 'identity' ? [] : undefined;
     if (media.mediaKeys || media.tagName !== 'VIDEO') return rows;
@@ -205,7 +205,7 @@
       } catch { /* Ignore malformed page events. */ }
     }
     media.addEventListener(reply, receive);
-    try { media.dispatchEvent(new CustomEvent('zdm-query-player-' + field, { detail: detail + '\n' + fieldNames })); }
+    try { media.dispatchEvent(new CustomEvent('zdm-query-player-' + field, { detail: detail + '\n' + (names || '') })); }
     finally { media.removeEventListener(reply, receive); }
     return rows;
   }
@@ -289,17 +289,28 @@
     player.menu.classList.remove('zdm-menu-open');
     player.menu.replaceChildren();
   }
+  // What identifies the player's item, and nothing else: pages keep rewriting times,
+  // counters and lazy links around a player, which must not dismiss its menu.
   function fingerprint(player, card = cardFor(player.media)) {
     const media = player.media;
-    return JSON.stringify([location.href, media.currentSrc, media.getAttribute('src'), media.poster, card,
+    return JSON.stringify([location.href, media.currentSrc, media.getAttribute('src'), media.poster,
+      card.id, card.posterId, card.rendered?.id, media.closest('a[href]')?.href,
       [...media.querySelectorAll('source[src]')].map(el => el.src)]);
   }
   function valid(job) {
-    if (job !== active || !enabled || document.hidden || !job.player.media.isConnected ||
-        job.key !== fingerprint(job.player)) return false;
-    const rect = job.player.button.getBoundingClientRect();
-    return Math.abs(rect.right - job.rect.right) <= 3 && Math.abs(rect.bottom - job.rect.bottom) <= 3 &&
+    return job === active && enabled && !document.hidden && job.player.media.isConnected &&
+      job.key === fingerprint(job.player) &&
       job.dpr === devicePixelRatio && job.x === window.screenX && job.y === window.screenY;
+  }
+  // The desktop menu is placed by the button, so scrolling the player away dismisses it.
+  // A banner that shifts the page, or a chat that scrolls itself, does not.
+  function scrolled(event) {
+    const job = active, target = event.target;
+    if (job && (target === document || within(target, job.player.media))) {
+      const now = job.player.media.getBoundingClientRect();
+      if (Math.abs(now.left - job.place.left) > 3 || Math.abs(now.top - job.place.top) > 3) close();
+    }
+    schedule();
   }
   function open(player, event) {
     if (!event.isTrusted || !enabled || !player.media.isConnected) return;
@@ -315,7 +326,7 @@
     const started = performance.now();
     const info = describe(player.media);
     info.scanMs = Math.round(performance.now() - started);
-    const job = active = { player, id, rect, key: fingerprint(player, info.card), x: window.screenX, y: window.screenY, dpr: devicePixelRatio };
+    const job = active = { player, id, place: player.media.getBoundingClientRect(), key: fingerprint(player, info.card), x: window.screenX, y: window.screenY, dpr: devicePixelRatio };
     const anchor = event.type !== 'contextmenu' && event.detail > 0 ? {
       x: (event.screenX - (screen.left || 0)) / screen.width, y: (event.screenY - (screen.top || 0)) / screen.height,
       dx: rect.right - event.clientX, dy: rect.bottom - event.clientY,
@@ -327,13 +338,14 @@
     if (!post({ type: 'open', id, anchor, ...info })) return close(false);
     job.timer = setInterval(() => { if (!valid(job)) close(); }, 200);
   }
-  function choose(job, fields = {}) {
+  function confirmPlayer(job) {
     if (!valid(job)) return close();
-    post({ type: 'confirm', id: job.id, ...fields });
+    post({ type: 'confirm', id: job.id });
   }
 
-  function readTracks(job, { attempt = 0, catalog = false, retryMs = 0, scanInline = true }) {
+  function readTracks(job, { attempt = 0, catalog = false, retryMs = 0, scanInline = true, trackFields }) {
     if (job !== active) return;
+    if (trackFields) job.trackFields = JSON.stringify(trackFields);
     if (!valid(job)) return close();
     const media = job.player.media, src = media.currentSrc || media.src;
     if ((!catalog && !src?.startsWith('blob:')) || media.mediaKeys) return close();
@@ -343,58 +355,22 @@
       return;
     }
     const detail = typeof catalog === 'string' ? catalog : catalog ? 'catalog' : scanInline ? 'fallback' : '';
-    const reading = queryPlayer(media, 'tracks', detail);
+    const reading = queryPlayer(media, 'tracks', detail, job.trackFields);
     if (!valid(job) || media.mediaKeys) return close();
     post({ type: 'tracks', id: job.id, reading, ready: media.readyState >= 2, attempt });
   }
 
   // The desktop model already contains every row in the user's chosen ordering.
-  function showMenu(job, msg) {
-    const menu = job.player.menu;
-    menu.replaceChildren();
-    make(menu, 'div', 'zdm-menu-title', msg.title).title = msg.title;
-    const actions = make(menu, 'div', 'zdm-menu-actions');
-    function picker(name, rows) {
-      const holder = make(menu, 'label', 'zdm-menu-row');
-      make(holder, 'span', '', name);
-      const select = make(holder, 'select', 'zdm-picker-btn');
-      for (const r of rows) make(select, 'option', '', r.label);
-      select.addEventListener('change', update);
-      return select;
-    }
-    const primary = picker(msg.video ? 'Video quality' : 'Audio', msg.rows);
-    const track = picker('Audio track', msg.tracks);
-    const total = make(menu, 'div', 'zdm-total-size');
-    make(total, 'span', '', 'Total size');
-    const amount = make(total, 'strong', '');
-    function action(label, action, primaryButton) {
-      const btn = make(actions, 'button', 'zdm-menu-btn' + (primaryButton ? ' zdm-menu-btn-primary' : ''), label);
-      btn.onclick = e => {
-        if (e.isTrusted) choose(job, { index: primary.selectedIndex, audio: track.selectedIndex, action });
-      };
-      return btn;
-    }
-    const audioOnly = action('Audio only', 'audio');
-    if (msg.transcript) action('Transcript', 'transcript');
-    action('Download', 'download', true);
-    function update() {
-      const row = msg.rows[primary.selectedIndex];
-      const paired = msg.video && !row.muxed && msg.tracks.length;
-      audioOnly.style.display = !msg.video || (!msg.tracks.length && !row.muxed) ? 'none' : '';
-      track.parentElement.hidden = !paired || msg.simple;
-      const bytes = row.size + (paired ? msg.tracks[track.selectedIndex]?.size || 0 : 0);
-      amount.textContent = bytes ? (bytes / 1048576).toFixed(2) + ' MB' : '—';
-    }
-    update();
-    menu.classList.add('zdm-menu-open');
-    const r = menu.getBoundingClientRect();
-    if (r.left < 6) menu.style.right = (8 + r.left - 6) + 'px';
-    if (r.bottom > innerHeight && job.rect.top >= r.height + 6) menu.style.top = -(r.height + 6) + 'px';
-  }
   function handle(msg) {
     if (msg.type === 'enabled') {
       enabled = msg.value;
-      fieldNames = enabled && msg.fields ? JSON.stringify(msg.fields) : '';
+      fieldNames = {};
+      if (enabled && msg.fields) {
+        const f = msg.fields;
+        fieldNames.sources = JSON.stringify(f.sources || f);
+        fieldNames.identity = JSON.stringify(f.identity || f);
+        if (!f.sources) fieldNames.tracks = fieldNames.sources;
+      }
       prepare = !!msg.prepare;
       if (!enabled) close();
       schedule();
@@ -404,18 +380,9 @@
     if (!job || job.id !== msg.id) return;
     if (!valid(job)) return close();
     const { button, menu } = job.player;
-    if (msg.type === 'title') {
-      const label = menu.querySelector('.zdm-menu-title');
-      if (label) label.title = label.textContent = msg.title;
-      return;
-    }
     if (msg.type === 'request-tracks') return readTracks(job, msg);
     if (msg.type === 'opened') menu.classList.remove('zdm-menu-open');
-    if (msg.type === 'validate') choose(job);
-    if (msg.type === 'menu') {
-      showMenu(job, msg);
-      if (msg.trace) post({ type: 'shown', id: job.id });
-    }
+    if (msg.type === 'validate') confirmPlayer(job);
     if (msg.type === 'error') {
       menu.replaceChildren();
       make(menu, 'div', 'zdm-menu-header', msg.text);
@@ -533,6 +500,26 @@
     }
     return false;
   }
+  // The part of the player its own page actually shows. A carousel keeps the next and
+  // previous videos inside the window but clipped away, and those must get no button.
+  function shownRect(media) {
+    let { left, top, right, bottom } = media.getBoundingClientRect();
+    let position = getComputedStyle(media).position;
+    for (let n = parentOf(media); n && n !== document.body && n !== document.documentElement; n = parentOf(n)) {
+      const css = getComputedStyle(n);
+      if (css.display === 'contents') continue;
+      // An absolute or fixed box escapes the clipping of ancestors that do not contain it.
+      const contains = css.transform !== 'none' || css.filter !== 'none' || css.perspective !== 'none' ||
+        /paint|layout|strict|content/.test(css.contain);
+      if ((position === 'fixed' && !contains) ||
+          (position === 'absolute' && !contains && css.position === 'static')) continue;
+      position = css.position;
+      const box = n.getBoundingClientRect();
+      if (css.overflowX !== 'visible') { left = Math.max(left, box.left); right = Math.min(right, box.right); }
+      if (css.overflowY !== 'visible') { top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+    }
+    return { left, top, right, bottom, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+  }
   let poll = 0;
   // Share of the player (or of the screen, if smaller) that must stay in view for the button.
   const SCROLL_LIMIT = 0.7;
@@ -549,7 +536,7 @@
         overlay.remove();
         continue;
       }
-      const rect = media.getBoundingClientRect();
+      const rect = shownRect(media);
       const audio = media.tagName === 'AUDIO';
       // Like the desktop app: the button follows the player only while enough of it is
       // left in view. Once it is scrolled mostly away the button goes too.
@@ -563,10 +550,10 @@
       const visible = onScreen && (audio || !covered(media, rect));
       overlay.classList.toggle('zdm-visible', visible);
       overlay.hidden = !visible;
-      if (!visible) {
-        if (active?.player === player) close();
-        continue;
-      }
+      // A toast or a hover card passing over the player hides the button only; the
+      // open menu goes when the player itself leaves the screen.
+      if (!onScreen && active?.player === player) close();
+      if (!visible) continue;
       if (prepare && !audio && !media.mediaKeys && !active) {
         prepare = false;
         post({ type: 'prepare' });
@@ -604,9 +591,10 @@
   mutations.observe(document.documentElement, { childList: true, subtree: true });
   scan(document.documentElement);
   if (retired) return;
-  document.addEventListener('pointerdown', e => { if (!root.contains(e.target)) close(); }, true);
-  addEventListener('keydown', e => { if (e.key === 'Escape') close(); }, true);
-  addEventListener('scroll', schedule, { capture: true, passive: true });
+  // Only the person dismisses the menu: pages dispatch pointer and key events of their own.
+  document.addEventListener('pointerdown', e => { if (e.isTrusted && !root.contains(e.target)) close(); }, true);
+  addEventListener('keydown', e => { if (e.isTrusted && e.key === 'Escape') close(); }, true);
+  addEventListener('scroll', scrolled, { capture: true, passive: true });
   addEventListener('resize', schedule, { passive: true });
   addEventListener('pagehide', () => {
     close();
@@ -618,8 +606,9 @@
   try {
     chrome.storage.local.get({ buttonStyle: style }, data => changeStyle(data.buttonStyle));
     chrome.runtime.onMessage.addListener((msg, sender, reply) => {
-      if (msg.type === 'set-button-style') changeStyle(msg.style);
       if (msg.type === 'page-title' && window === window.top && sender.id === chrome.runtime.id) reply({ titles: titlesFor() });
+      // Tells background.js this page already runs the script and needs no refresh.
+      if (msg.type === 'zdm-ping' && window === window.top && sender.id === chrome.runtime.id) reply({ ok: true });
     });
     chrome.storage.onChanged.addListener(data => { if (data.buttonStyle) changeStyle(data.buttonStyle.newValue); });
   } catch { return retire(); }

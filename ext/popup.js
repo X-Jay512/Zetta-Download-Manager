@@ -1,4 +1,3 @@
-const APP = 'http://127.0.0.1:29512';
 
 let currentButtonStyle = 'square';
 const popupLogoEl = document.getElementById('popup-logo');
@@ -26,16 +25,7 @@ function setButtonStyle(style) {
   if (chrome.storage && chrome.storage.local) {
     chrome.storage.local.set({ buttonStyle: currentButtonStyle });
   }
-  chrome.runtime.sendMessage({ type: 'button-style-changed', style: currentButtonStyle }).catch(() => {});
-  if (chrome.tabs && chrome.tabs.query) {
-    chrome.tabs.query({}, (tabs) => {
-      for (const tab of tabs || []) {
-        if (tab && tab.id != null) {
-          chrome.tabs.sendMessage(tab.id, { type: 'set-button-style', style: currentButtonStyle }).catch(() => {});
-        }
-      }
-    });
-  }
+
 }
 
 function toggleButtonStyle() {
@@ -77,10 +67,7 @@ function setConnected(on) {
 
 async function load() {
   try {
-    const ping = await fetch(APP + '/ping');
-    if (!ping.ok) throw new Error('down');
-    const res = await fetch(APP + '/settings');
-    const data = await res.json();
+    const data = await call('/settings');
     const catchSettings = data.catch || {};
     captureEl.checked = catchSettings.interceptDownloads !== false;
     findEl.checked = catchSettings.sniffVideos !== false;
@@ -101,18 +88,14 @@ async function load() {
 
 async function save() {
   try {
-    await fetch(APP + '/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    await call('/settings', {
         catch: {
           interceptDownloads: captureEl.checked,
           sniffVideos: findEl.checked,
           addSilently: silentEl.checked,
           contextDownload: contextMenuEl ? contextMenuEl.checked : true,
         },
-      }),
-    });
+      });
     setConnected(true);
     chrome.runtime.sendMessage({ type: 'settings-changed' }).catch(() => {});
   } catch {
@@ -129,6 +112,18 @@ if (contextMenuEl) {
       chrome.storage.local.set({ contextMenu: contextMenuEl.checked });
     }
     save();
+  });
+}
+// Chromium only: the request must come straight from the click.
+const allowEl = document.getElementById('allow-sites');
+const sites = chrome.runtime.getManifest?.().optional_host_permissions;
+if (allowEl && sites) {
+  chrome.permissions.contains({ origins: sites }).then(granted => { allowEl.hidden = granted; });
+  allowEl.addEventListener('click', async () => {
+    if (await chrome.permissions.request({ origins: sites })) {
+      allowEl.textContent = 'Done';
+      allowEl.disabled = true;
+    }
   });
 }
 document.getElementById('more').addEventListener('click', () => chrome.runtime.openOptionsPage());

@@ -1,15 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Zetta Download Manager",
-  "version": "1.1.0",
+  "version": "1.1.6",
   "description": "Download files with Zetta Download Manager",
   "permissions": [
     "storage",
     "downloads",
-    "contextMenus"
-  ],
-  "host_permissions": [
-    "http://127.0.0.1/*"
+    "contextMenus",
+    "nativeMessaging",
+    "scripting"
   ],
   "action": {
     "default_popup": "popup.html",
@@ -32,33 +31,6 @@
   "background": {
     "service_worker": "background.js"
   },
-  "content_scripts": [
-    {
-      "matches": [
-        "https://*/*",
-        "http://*/*"
-      ],
-      "all_frames": true,
-      "js": [
-        "content.js"
-      ],
-      "css": [
-        "overlay.css"
-      ],
-      "run_at": "document_idle"
-    },
-    {
-      "matches": [
-        "https://*/*"
-      ],
-      "all_frames": true,
-      "js": [
-        "media-source.js"
-      ],
-      "world": "MAIN",
-      "run_at": "document_start"
-    }
-  ],
   "web_accessible_resources": [
     {
       "resources": [
@@ -72,5 +44,10 @@
         "http://*/*"
       ]
     }
-  ]
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq9bJvCI8uYgsfSeUskirVukEoC5pEVCMcZ9HJfVwo9tzpBme9AKmKF/0qbSKh979OvWSf7y4t7RnEyB2xuaoKuNpO+hGPDK+chL1Y8CiRoWa9hu8Jxu9BOe2CIE1ul1A7eu//6y2HHfTHpEOvp5+CUZcyI6N4O+uFNWj1t06LjVA8YD/nuI7KteBbGc3p2b6XuzLlRlSeSsrhffUFCENk/pk3CyCkgrSJFz4Eu5Ekpk7v7JBDV+i2gk/exaINZwpVmzRne/5iWqNm66SKAKCctuKrZ9bb4fGzNcDxxHxVViELwh2wJGabl7KWX8Bi3hA2BwXjBZWsXWSoqv4OvoQrwIDAQAB"
 }

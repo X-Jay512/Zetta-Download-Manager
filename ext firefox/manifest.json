@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Zetta Download Manager",
-  "version": "1.1.0",
+  "version": "1.1.6",
   "description": "Download files with Zetta Download Manager",
   "browser_specific_settings": {
     "gecko": {
@@ -17,10 +17,8 @@
   "permissions": [
     "storage",
     "downloads",
-    "contextMenus"
-  ],
-  "host_permissions": [
-    "http://127.0.0.1/*"
+    "contextMenus",
+    "nativeMessaging"
   ],
   "action": {
     "default_popup": "popup.html",
@@ -42,6 +40,7 @@
   },
   "background": {
     "scripts": [
+      "native.js",
       "background.js"
     ]
   },
